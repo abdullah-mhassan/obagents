@@ -1,0 +1,138 @@
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type { DatabaseType } from "./db.js";
+import { openDatabase, getDbPath } from "./db.js";
+import type { Episode } from "./schema.js";
+import { getJsonlPath, enqueueJsonlJob } from "./jsonl.js";
+import { logger } from "../utils/logger.js";
+
+export interface RebuildJsonlOptions {
+  db?: DatabaseType;
+}
+
+export interface RebuildDbOptions {
+  dbPath?: string;
+  inMemory?: boolean;
+}
+
+/**
+ * Re-writes `episodes.jsonl` from SQLite DB to ensure 100% parity. The read
+ * and rewrite run as one job on the per-file mirror queue, so pending appends
+ * land first and later appends resume only after the rewrite completes.
+ */
+export async function rebuildJsonlFromDb(
+  agentName: string,
+  options: RebuildJsonlOptions = {},
+): Promise<number> {
+  const ownsDb = !options.db;
+  const db = options.db ?? openDatabase({ agentName });
+
+  try {
+    return await enqueueJsonlJob(agentName, async () => {
+      const episodes = db
+        .prepare("SELECT * FROM episodes WHERE agent_name = ? ORDER BY id ASC")
+        .all(agentName) as Episode[];
+
+      const jsonlPath = getJsonlPath(agentName);
+      mkdirSync(dirname(jsonlPath), { recursive: true });
+
+      const content = episodes.map((ep) => JSON.stringify(ep)).join("\n") + (episodes.length > 0 ? "\n" : "");
+      writeFileSync(jsonlPath, content, "utf8");
+
+      return episodes.length;
+    });
+  } finally {
+    if (ownsDb) {
+      db.close();
+    }
+  }
+}
+
+/**
+ * Re-creates SQLite DB from `episodes.jsonl`. The mirror is best-effort, so a
+ * rebuild only restores what the mirror holds — when the existing DB contains
+ * newer episodes than the JSONL (i.e. the mirror lagged or dropped appends),
+ * warn loudly instead of silently discarding data.
+ */
+export function rebuildDbFromJsonl(
+  agentName: string,
+  options: RebuildDbOptions = {},
+): number {
+  const jsonlPath = getJsonlPath(agentName);
+  const episodes: Episode[] = [];
+
+  if (existsSync(jsonlPath)) {
+    const fileContent = readFileSync(jsonlPath, "utf8");
+    const lines = fileContent.split("\n").filter((l) => l.trim().length > 0);
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line) as Episode;
+        if (parsed && typeof parsed.id === "number") {
+          episodes.push(parsed);
+        }
+      } catch {
+        // Skip malformed lines
+      }
+    }
+  }
+
+  const dbPath = options.dbPath ?? (options.inMemory ? ":memory:" : getDbPath(agentName));
+
+  // Parity guard: if the live DB has newer rows than the mirror, restoring
+  // from JSONL would drop them. Warn before the destructive rebuild. The
+  // check only inspects the live store, so it opens read-only: a verification
+  // pass must never write (WAL sidecars, schema/migration side effects) to
+  // the database it is merely reading.
+  if (!options.inMemory && existsSync(dbPath)) {
+    const live = openDatabase({ agentName, path: dbPath, inMemory: false, readonly: true });
+    try {
+      const maxLive = live
+        .prepare("SELECT MAX(id) AS m FROM episodes")
+        .get() as { m: number | null };
+      const maxMirror = episodes.reduce((max, ep) => Math.max(max, ep.id), 0);
+      if (maxLive.m !== null && maxLive.m > maxMirror) {
+        logger.warning(
+          `rebuild-db: episodes.jsonl is behind state.db (max id ${maxMirror} vs ${maxLive.m}). ` +
+            `Episodes newer than the mirror will be lost. Run "obagents memory rebuild-jsonl ${agentName}" first if the DB is the source of truth.`,
+        );
+      }
+    } finally {
+      live.close();
+    }
+  }
+
+  const db = openDatabase({ agentName, path: dbPath, inMemory: options.inMemory });
+
+  try {
+    const rebuildTx = db.transaction((list: Episode[]) => {
+      db.prepare("DELETE FROM episodes").run();
+
+      const insertStmt = db.prepare(
+        `INSERT INTO episodes (id, agent_name, source, content, tags, supersedes, archived_by, user_id, run_id, metadata, mirrored_in_prose, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const ep of list) {
+        insertStmt.run(
+          ep.id,
+          ep.agent_name || agentName,
+          ep.source,
+          ep.content,
+          ep.tags ?? null,
+          ep.supersedes ?? null,
+          ep.archived_by ?? null,
+          (ep as Partial<Episode>).user_id ?? null,
+          (ep as Partial<Episode>).run_id ?? null,
+          (ep as Partial<Episode>).metadata ?? null,
+          (ep as Partial<Episode>).mirrored_in_prose ?? null,
+          ep.created_at,
+        );
+      }
+    });
+
+    rebuildTx(episodes);
+    return episodes.length;
+  } finally {
+    db.close();
+  }
+}
