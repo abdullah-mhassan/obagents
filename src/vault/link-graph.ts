@@ -2,7 +2,8 @@ import { getAgentMeta, initializeAgentMeta, updateAgentMeta as updateAgentMetaSt
 import { projectVault, normalizeProjectPath, type ProjectConfig } from "./project.js";
 import { updateRegistry, type AgentRegistryEntry } from "./registry.js";
 import { type SupportedTarget } from "../utils/constants.js";
-import { logger } from "../utils/logger.js";
+import { clearLinkIntent, withLinkGraphLock, writeLinkIntent } from "./link-journal.js";
+import { repairLinkGraphLocked } from "./doctor.js";
 
 export type LinkStateAction = "link" | "unlink";
 
@@ -11,6 +12,39 @@ export interface UpdateLinkStateOptions {
   keepProject?: boolean;
   /** The agent that re-applied targets will serve as the new active agent (unlink fallback). */
   activeAgent?: string;
+}
+
+/**
+ * A failed operation left the Link Graph stores disagreeing AND a rollback
+ * refused to overwrite a store that changed concurrently. The vault is left
+ * as-is (with the interrupted-operation intent kept) so one
+ * `obagents doctor --fix` run can reconcile it.
+ */
+export class LinkGraphConflictError extends Error {
+  readonly conflicts: string[];
+  constructor(conflicts: string[], causeMessage: string) {
+    super(
+      `${causeMessage} Refusing to roll back concurrently changed ` +
+        `${conflicts.length === 1 ? "store" : "stores"} (${conflicts.join("; ")}). ` +
+        `Run "obagents doctor --fix" to reconcile the Link Graph.`,
+    );
+    this.name = "LinkGraphConflictError";
+    this.conflicts = conflicts;
+  }
+}
+
+/** Key-order-insensitive comparison so equivalent stores compare equal. */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
 }
 
 /**
@@ -37,8 +71,19 @@ export class LinkGraph {
   }
 
   /**
-   * Atomically updates Registry (`agents.json`), Agent Metadata (`agent.json`),
-   * and Project Config (`.obagents-project.json`) with rollback protection.
+   * Updates Registry (`agents.json`), Agent Metadata (`agent.json`), and
+   * Project Config (`.obagents-project.json`) as one operation.
+   *
+   * The whole operation runs under a single operation-level lock (one lock
+   * domain for all three stores, so two processes cannot interleave store
+   * writes), with an intent record written before the first store and cleared
+   * after the last. A crash between stores leaves the intent behind; the next
+   * operation rolls it forward before recording its own.
+   *
+   * Rollback never overwrites a store that changed concurrently: it restores
+   * a store only when the store still holds exactly what this operation
+   * wrote, and otherwise surfaces a `LinkGraphConflictError` that keeps the
+   * intent, so `obagents doctor --fix` can reconcile the disagreement.
    */
   async updateLinkState(
     agentName: string,
@@ -50,180 +95,101 @@ export class LinkGraph {
     const normProject = normalizeProjectPath(projectDir);
     const validTargets = targets as SupportedTarget[];
 
-    const rollbacks: Array<() => Promise<unknown>> = [];
+    await withLinkGraphLock(async () => {
+      // Roll forward whatever a crashed predecessor left behind first.
+      await repairLinkGraphLocked();
 
-    try {
-      if (action === "link") {
-        // 1. Update ProjectConfig safely under lock
-        let prevProjectConfig: ProjectConfig | undefined;
-        await this.updateProjectConfig(normProject, (config) => {
-          prevProjectConfig = config;
-          const linkedAgents = [...new Set([...config.linkedAgents, agentName])];
-          const activeAgent = config.activeAgent ?? agentName;
-          return { ...config, linkedAgents, activeAgent };
-        });
-        rollbacks.push(() => {
-          if (prevProjectConfig !== undefined) {
-            const restoredConfig = prevProjectConfig;
-            return this.updateProjectConfig(normProject, (current) => {
-              if (JSON.stringify(current) !== JSON.stringify(restoredConfig)) {
-                logger.warning(
-                  `Rollback: project config for "${normProject}" changed concurrently; restoring the pre-operation snapshot may overwrite it.`,
-                );
-              }
-              return restoredConfig;
-            });
-          }
-          return Promise.resolve();
-        });
+      await writeLinkIntent({
+        agentName,
+        projectDir: normProject,
+        targets: [...validTargets],
+        action,
+        options: {
+          replace: options.replace,
+          keepProject: options.keepProject,
+          activeAgent: options.activeAgent,
+        },
+      });
 
-        // 2. Update AgentMeta safely under lock
-        let prevAgentMeta: AgentMeta | undefined;
-        const nextAgentMeta = await this.updateAgentMeta(agentName, (meta) => {
-          prevAgentMeta = meta;
-          const currentMeta: AgentMeta = {
-            ...meta,
-            links: meta.links.map((l) => ({
-              projectDir: l.projectDir,
-              targets: [...l.targets],
-            })),
-          };
-          const existingLink = currentMeta.links.find(
-            (l) => l.projectDir === normProject,
-          );
-          if (existingLink) {
-            existingLink.targets = options.replace
-              ? ([...new Set(validTargets)] as SupportedTarget[])
-              : ([...new Set([...existingLink.targets, ...validTargets])] as SupportedTarget[]);
-          } else {
-            currentMeta.links.push({
-              projectDir: normProject,
-              targets: [...new Set(validTargets)] as SupportedTarget[],
-            });
-          }
-          return currentMeta;
-        });
-        rollbacks.push(() => {
-          if (prevAgentMeta !== undefined) {
-            const restoredMeta = prevAgentMeta;
-            return this.updateAgentMeta(agentName, (current) => {
-              if (JSON.stringify(current) !== JSON.stringify(restoredMeta)) {
-                logger.warning(
-                  `Rollback: metadata for agent "${agentName}" changed concurrently; restoring the pre-operation snapshot may overwrite it.`,
-                );
-              }
-              return restoredMeta;
-            });
-          }
-          return Promise.resolve();
-        });
+      // Each rollback restores its store only when untouched since this
+      // operation wrote it, and reports a conflict description otherwise.
+      const rollbacks: Array<() => Promise<string | null>> = [];
 
-        // 3. Update Registry safely under lock
-        await updateRegistry((registry) => {
-          const existingEntry = registry.agents[agentName];
-          const createdAt =
-            existingEntry?.createdAt ??
-            nextAgentMeta.createdAt ??
-            new Date().toISOString();
-          const allTargets = [
-            ...new Set(nextAgentMeta.links.flatMap((l) => l.targets)),
-          ];
-          return {
-            ...registry,
-            agents: {
-              ...registry.agents,
-              [agentName]: { createdAt, targets: allTargets },
-            },
-          };
-        });
-      } else {
-        // action === "unlink"
-        // 1. Update AgentMeta safely under lock
-        let prevAgentMeta: AgentMeta | undefined;
-        let remainingTargetsForProject: SupportedTarget[] = [];
-        const nextAgentMeta = await this.updateAgentMeta(agentName, (meta) => {
-          prevAgentMeta = meta;
-          const currentMeta: AgentMeta = {
-            ...meta,
-            links: meta.links.map((l) => ({
-              projectDir: l.projectDir,
-              targets: [...l.targets],
-            })),
-          };
-          const existingLinkIndex = currentMeta.links.findIndex(
-            (l) => l.projectDir === normProject,
-          );
-          if (existingLinkIndex >= 0) {
-            const existingLink = currentMeta.links[existingLinkIndex];
-            if (existingLink) {
-              if (validTargets.length === 0) {
-                currentMeta.links.splice(existingLinkIndex, 1);
-              } else {
-                const remaining = existingLink.targets.filter(
-                  (t) => !validTargets.includes(t),
-                );
-                if (remaining.length === 0) {
-                  currentMeta.links.splice(existingLinkIndex, 1);
-                } else {
-                  existingLink.targets = remaining;
-                  remainingTargetsForProject = remaining;
-                }
-              }
-            }
-          }
-          return currentMeta;
-        });
-        rollbacks.push(() => {
-          if (prevAgentMeta !== undefined) {
-            const restoredMeta = prevAgentMeta;
-            return this.updateAgentMeta(agentName, (current) => {
-              if (JSON.stringify(current) !== JSON.stringify(restoredMeta)) {
-                logger.warning(
-                  `Rollback: metadata for agent "${agentName}" changed concurrently; restoring the pre-operation snapshot may overwrite it.`,
-                );
-              }
-              return restoredMeta;
-            });
-          }
-          return Promise.resolve();
-        });
-
-        // 2. Update ProjectConfig safely under lock if no targets remain
-        if (!options.keepProject && remainingTargetsForProject.length === 0) {
+      try {
+        if (action === "link") {
+          // 1. Update ProjectConfig safely under lock
           let prevProjectConfig: ProjectConfig | undefined;
-          await this.updateProjectConfig(normProject, (config) => {
+          const nextProjectConfig = await this.updateProjectConfig(normProject, (config) => {
             prevProjectConfig = config;
-            const linkedAgents = config.linkedAgents.filter(
-              (a) => a !== agentName,
-            );
-            // When a fallback agent re-applied the targets, it becomes the
-            // active runtime agent instead of leaving the project orphaned.
-            const activeAgent =
-              config.activeAgent === agentName
-                ? options.activeAgent ?? undefined
-                : config.activeAgent;
+            const linkedAgents = [...new Set([...config.linkedAgents, agentName])];
+            const activeAgent = config.activeAgent ?? agentName;
             return { ...config, linkedAgents, activeAgent };
           });
-          rollbacks.push(() => {
-            if (prevProjectConfig !== undefined) {
-              const restoredConfig = prevProjectConfig;
-              return this.updateProjectConfig(normProject, (current) => {
-                if (JSON.stringify(current) !== JSON.stringify(restoredConfig)) {
-                  logger.warning(
-                    `Rollback: project config for "${normProject}" changed concurrently; restoring the pre-operation snapshot may overwrite it.`,
-                  );
-                }
-                return restoredConfig;
+          rollbacks.push(async () => {
+            if (prevProjectConfig === undefined) return null;
+            const restoredConfig = prevProjectConfig;
+            let current: ProjectConfig;
+            try {
+              current = await projectVault.getProjectConfig(normProject);
+            } catch {
+              return `Project Config for "${normProject}" cannot be verified, so its pre-operation snapshot was not restored`;
+            }
+            if (stableStringify(current) !== stableStringify(nextProjectConfig)) {
+              return `Project Config for "${normProject}" changed while the failed operation was rolling back`;
+            }
+            await projectVault.writeProjectConfig(normProject, restoredConfig);
+            return null;
+          });
+
+          // 2. Update AgentMeta safely under lock
+          let prevAgentMeta: AgentMeta | undefined;
+          const nextAgentMeta = await this.updateAgentMeta(agentName, (meta) => {
+            prevAgentMeta = meta;
+            const currentMeta: AgentMeta = {
+              ...meta,
+              links: meta.links.map((l) => ({
+                projectDir: l.projectDir,
+                targets: [...l.targets],
+              })),
+            };
+            const existingLink = currentMeta.links.find(
+              (l) => l.projectDir === normProject,
+            );
+            if (existingLink) {
+              existingLink.targets = options.replace
+                ? ([...new Set(validTargets)] as SupportedTarget[])
+                : ([...new Set([...existingLink.targets, ...validTargets])] as SupportedTarget[]);
+            } else {
+              currentMeta.links.push({
+                projectDir: normProject,
+                targets: [...new Set(validTargets)] as SupportedTarget[],
               });
             }
-            return Promise.resolve();
+            return currentMeta;
           });
-        }
+          rollbacks.push(async () => {
+            if (prevAgentMeta === undefined) return null;
+            const restoredMeta = prevAgentMeta;
+            let current: AgentMeta | null;
+            try {
+              current = await getAgentMeta(agentName);
+            } catch {
+              return `Agent Metadata for "${agentName}" cannot be verified, so its pre-operation snapshot was not restored`;
+            }
+            if (stableStringify(current) !== stableStringify(nextAgentMeta)) {
+              return `Agent Metadata for "${agentName}" changed while the failed operation was rolling back`;
+            }
+            await this.updateAgentMeta(agentName, () => restoredMeta);
+            return null;
+          });
 
-        // 3. Update Registry safely under lock
-        await updateRegistry((registry) => {
-          const existingEntry = registry.agents[agentName];
-          if (existingEntry) {
+          // 3. Update Registry safely under lock
+          await updateRegistry((registry) => {
+            const existingEntry = registry.agents[agentName];
+            const createdAt =
+              existingEntry?.createdAt ??
+              nextAgentMeta.createdAt ??
+              new Date().toISOString();
             const allTargets = [
               ...new Set(nextAgentMeta.links.flatMap((l) => l.targets)),
             ];
@@ -231,23 +197,139 @@ export class LinkGraph {
               ...registry,
               agents: {
                 ...registry.agents,
-                [agentName]: { ...existingEntry, targets: allTargets },
+                [agentName]: { createdAt, targets: allTargets },
               },
             };
+          });
+        } else {
+          // action === "unlink"
+          // 1. Update AgentMeta safely under lock
+          let prevAgentMeta: AgentMeta | undefined;
+          let remainingTargetsForProject: SupportedTarget[] = [];
+          const nextAgentMeta = await this.updateAgentMeta(agentName, (meta) => {
+            prevAgentMeta = meta;
+            const currentMeta: AgentMeta = {
+              ...meta,
+              links: meta.links.map((l) => ({
+                projectDir: l.projectDir,
+                targets: [...l.targets],
+              })),
+            };
+            const existingLinkIndex = currentMeta.links.findIndex(
+              (l) => l.projectDir === normProject,
+            );
+            if (existingLinkIndex >= 0) {
+              const existingLink = currentMeta.links[existingLinkIndex];
+              if (existingLink) {
+                if (validTargets.length === 0) {
+                  currentMeta.links.splice(existingLinkIndex, 1);
+                } else {
+                  const remaining = existingLink.targets.filter(
+                    (t) => !validTargets.includes(t),
+                  );
+                  if (remaining.length === 0) {
+                    currentMeta.links.splice(existingLinkIndex, 1);
+                  } else {
+                    existingLink.targets = remaining;
+                    remainingTargetsForProject = remaining;
+                  }
+                }
+              }
+            }
+            return currentMeta;
+          });
+          rollbacks.push(async () => {
+            if (prevAgentMeta === undefined) return null;
+            const restoredMeta = prevAgentMeta;
+            let current: AgentMeta | null;
+            try {
+              current = await getAgentMeta(agentName);
+            } catch {
+              return `Agent Metadata for "${agentName}" cannot be verified, so its pre-operation snapshot was not restored`;
+            }
+            if (stableStringify(current) !== stableStringify(nextAgentMeta)) {
+              return `Agent Metadata for "${agentName}" changed while the failed operation was rolling back`;
+            }
+            await this.updateAgentMeta(agentName, () => restoredMeta);
+            return null;
+          });
+
+          // 2. Update ProjectConfig safely under lock if no targets remain
+          if (!options.keepProject && remainingTargetsForProject.length === 0) {
+            let prevProjectConfig: ProjectConfig | undefined;
+            const nextProjectConfig = await this.updateProjectConfig(normProject, (config) => {
+              prevProjectConfig = config;
+              const linkedAgents = config.linkedAgents.filter(
+                (a) => a !== agentName,
+              );
+              // When a fallback agent re-applied the targets, it becomes the
+              // active runtime agent instead of leaving the project orphaned.
+              const activeAgent =
+                config.activeAgent === agentName
+                  ? options.activeAgent ?? undefined
+                  : config.activeAgent;
+              return { ...config, linkedAgents, activeAgent };
+            });
+            rollbacks.push(async () => {
+              if (prevProjectConfig === undefined) return null;
+              const restoredConfig = prevProjectConfig;
+              let current: ProjectConfig;
+              try {
+                current = await projectVault.getProjectConfig(normProject);
+              } catch {
+                return `Project Config for "${normProject}" cannot be verified, so its pre-operation snapshot was not restored`;
+              }
+              if (stableStringify(current) !== stableStringify(nextProjectConfig)) {
+                return `Project Config for "${normProject}" changed while the failed operation was rolling back`;
+              }
+              await projectVault.writeProjectConfig(normProject, restoredConfig);
+              return null;
+            });
           }
-          return registry;
-        });
-      }
-    } catch (err) {
-      for (const rb of rollbacks.reverse()) {
-        try {
-          await rb();
-        } catch {
-          // ignore rollback failures to attempt best-effort recovery
+
+          // 3. Update Registry safely under lock
+          await updateRegistry((registry) => {
+            const existingEntry = registry.agents[agentName];
+            if (existingEntry) {
+              const allTargets = [
+                ...new Set(nextAgentMeta.links.flatMap((l) => l.targets)),
+              ];
+              return {
+                ...registry,
+                agents: {
+                  ...registry.agents,
+                  [agentName]: { ...existingEntry, targets: allTargets },
+                },
+              };
+            }
+            return registry;
+          });
         }
+      } catch (err) {
+        const conflicts: string[] = [];
+        for (const rb of rollbacks.reverse()) {
+          try {
+            const conflict = await rb();
+            if (conflict) conflicts.push(conflict);
+          } catch (rollbackErr) {
+            const reason = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+            conflicts.push(`a rollback write failed (${reason})`);
+          }
+        }
+        if (conflicts.length > 0) {
+          // Residue remains: keep the intent so `obagents doctor --fix`
+          // can roll the interrupted operation forward.
+          throw new LinkGraphConflictError(
+            conflicts,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        await clearLinkIntent();
+        throw err;
       }
-      throw err;
-    }
+
+      await clearLinkIntent();
+    });
   }
 
   async link(
@@ -262,12 +344,16 @@ export class LinkGraph {
   /**
    * Creates the Registry + AgentMeta pair for a new agent. The LinkGraph owns
    * every write to the metadata stores, so `createAgent` routes through here.
+   * Runs under the operation-level lock so a concurrent `updateLinkState`
+   * cannot interleave between the two writes.
    */
   async registerAgent(name: string, meta: AgentMeta): Promise<void> {
-    await initializeAgentMeta(name, meta);
-    await updateRegistry((registry) => {
-      registry.agents[name] = { createdAt: meta.createdAt, targets: [] };
-      return registry;
+    await withLinkGraphLock(async () => {
+      await initializeAgentMeta(name, meta);
+      await updateRegistry((registry) => {
+        registry.agents[name] = { createdAt: meta.createdAt, targets: [] };
+        return registry;
+      });
     });
   }
 
@@ -275,12 +361,14 @@ export class LinkGraph {
    * Removes the Registry entry + AgentMeta for a deleted agent.
    */
   async unregisterAgent(name: string, entry: AgentRegistryEntry | undefined): Promise<void> {
-    if (entry) {
-      await updateRegistry((registry) => {
-        delete registry.agents[name];
-        return registry;
-      });
-    }
+    await withLinkGraphLock(async () => {
+      if (entry) {
+        await updateRegistry((registry) => {
+          delete registry.agents[name];
+          return registry;
+        });
+      }
+    });
   }
 
   async unlink(
@@ -321,14 +409,16 @@ export class LinkGraph {
     agent: string | undefined,
   ): Promise<void> {
     const normProject = normalizeProjectPath(projectDir);
-    if (agent !== undefined) {
-      const config = await projectVault.getProjectConfig(normProject);
-      if (!config.linkedAgents.includes(agent)) {
-        throw new Error(`Cannot set active agent to "${agent}" because it is not linked to project "${projectDir}".`);
+    await withLinkGraphLock(async () => {
+      if (agent !== undefined) {
+        const config = await projectVault.getProjectConfig(normProject);
+        if (!config.linkedAgents.includes(agent)) {
+          throw new Error(`Cannot set active agent to "${agent}" because it is not linked to project "${projectDir}".`);
+        }
       }
-    }
-    await this.updateProjectConfig(normProject, (config) => {
-      return { ...config, activeAgent: agent };
+      await this.updateProjectConfig(normProject, (config) => {
+        return { ...config, activeAgent: agent };
+      });
     });
   }
 

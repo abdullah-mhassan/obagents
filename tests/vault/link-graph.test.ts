@@ -121,3 +121,228 @@ describe("link-graph ownership", () => {
   });
 });
 
+describe("link-graph transactions and repair", () => {
+  it("a crash between store writes is detectable and repairable by one command", async () => {
+    const journal = await import("../../src/vault/link-journal.js");
+    const { projectVault } = await import("../../src/vault/project.js");
+    const doctor = await import("../../src/vault/doctor.js");
+    const { readRegistry } = await import("../../src/vault/registry.js");
+
+    // Simulate SIGKILL after the first store of a link: the intent record and
+    // the Project Config were written; Agent Metadata and Registry were not.
+    await journal.writeLinkIntent({
+      agentName: "odba",
+      projectDir,
+      targets: ["cursor"],
+      action: "link",
+    });
+    await projectVault.updateProjectConfig(projectDir, (config) => ({
+      ...config,
+      linkedAgents: [...new Set([...config.linkedAgents, "odba"])],
+      activeAgent: config.activeAgent ?? "odba",
+    }));
+
+    const before = await doctor.checkLinkGraph({ projectDir });
+    expect(before.clean).toBe(false);
+    expect(before.findings.some((f) => f.kind === "unfinished-intent")).toBe(true);
+
+    const repair = await doctor.repairLinkGraph({ projectDir });
+    expect(repair.after.clean).toBe(true);
+
+    expect(await vaultGraph.getAgentsForProject(projectDir)).toContain("odba");
+    expect(await vaultGraph.getTargetsForAgent("odba", projectDir)).toEqual(["cursor"]);
+    expect((await readRegistry()).agents["odba"]?.targets).toContain("cursor");
+    expect(await journal.readLinkIntent()).toBeNull();
+  });
+
+  it("an interrupted unlink rolls forward instead of resurrecting the edge", async () => {
+    const journal = await import("../../src/vault/link-journal.js");
+    const { updateAgentMeta } = await import("../../src/vault/metadata.js");
+    const doctor = await import("../../src/vault/doctor.js");
+
+    await vaultGraph.link("odba", ["cursor"], projectDir);
+
+    // Simulate SIGKILL after the first store of an unlink: the intent record
+    // and the Agent Metadata drop were written; the Project Config still lists
+    // the agent. Repair must complete the removal, not re-add the edge.
+    await journal.writeLinkIntent({
+      agentName: "odba",
+      projectDir,
+      targets: ["cursor"],
+      action: "unlink",
+    });
+    await updateAgentMeta("odba", (meta) => ({
+      ...meta,
+      links: meta.links.filter((l) => l.projectDir !== projectDir),
+    }));
+
+    const before = await doctor.checkLinkGraph({ projectDir });
+    expect(before.clean).toBe(false);
+    expect(before.findings.some((f) => f.kind === "unfinished-intent")).toBe(true);
+
+    const repair = await doctor.repairLinkGraph({ projectDir });
+    expect(repair.after.clean).toBe(true);
+    expect(await vaultGraph.getAgentsForProject(projectDir)).not.toContain("odba");
+    expect(await vaultGraph.getTargetsForAgent("odba", projectDir)).toEqual([]);
+    expect(await journal.readLinkIntent()).toBeNull();
+  });
+
+  it("rollback refuses to clobber a store changed concurrently", async () => {
+    const { vi } = await import("vitest");
+    const registryModule = await import("../../src/vault/registry.js");
+    const { projectVault } = await import("../../src/vault/project.js");
+    const doctor = await import("../../src/vault/doctor.js");
+    const { LinkGraphConflictError } = await import("../../src/vault/link-graph.js");
+
+    await createAgent("ada");
+    await vaultGraph.link("odba", ["cursor"], projectDir);
+
+    const spy = vi.spyOn(registryModule, "updateRegistry").mockImplementationOnce(async () => {
+      // A second process lands a write between our stores, then our write fails.
+      await projectVault.updateProjectConfig(projectDir, (config) => ({
+        ...config,
+        linkedAgents: [...new Set([...config.linkedAgents, "ada"])],
+      }));
+      throw new Error("Registry Write Failure");
+    });
+
+    await expect(
+      vaultGraph.updateLinkState("odba", projectDir, ["copilot"], "link"),
+    ).rejects.toThrow(/doctor --fix/);
+    spy.mockRestore();
+
+    // The concurrent writer's edge survived our rollback instead of being
+    // last-writer-wins overwritten.
+    expect(await vaultGraph.getAgentsForProject(projectDir)).toContain("ada");
+
+    const before = await doctor.checkLinkGraph({ projectDir });
+    expect(before.clean).toBe(false);
+
+    const repair = await doctor.repairLinkGraph({ projectDir });
+    expect(repair.after.clean).toBe(true);
+    expect(await vaultGraph.getAgentsForProject(projectDir)).toEqual(
+      expect.arrayContaining(["odba", "ada"]),
+    );
+    expect(await vaultGraph.getTargetsForAgent("odba", projectDir)).toEqual(
+      expect.arrayContaining(["cursor", "copilot"]),
+    );
+  });
+
+  it("two concurrent processes cannot permanently disagree", async () => {
+    const { spawn } = await import("node:child_process");
+    const { fileURLToPath, pathToFileURL } = await import("node:url");
+    const { dirname, join, resolve } = await import("node:path");
+    const doctor = await import("../../src/vault/doctor.js");
+    const { readRegistry } = await import("../../src/vault/registry.js");
+
+    await createAgent("ada");
+
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const srcDir = resolve(testDir, "../../src");
+    const harnessDir = join(tmpRoot, ".test-harness");
+    await fs.mkdir(harnessDir, { recursive: true });
+    const hooksPath = join(harnessDir, "ts-hooks.mjs");
+    const registerPath = join(harnessDir, "ts-register.mjs");
+    const childPath = join(harnessDir, "link-child.mjs");
+    await fs.writeFile(
+      hooksPath,
+      `import { existsSync } from "node:fs";\n` +
+        `import { fileURLToPath } from "node:url";\n` +
+        `export async function resolve(specifier, context, next) {\n` +
+        `  try { return await next(specifier, context); }\n` +
+        `  catch (err) {\n` +
+        `    if (specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {\n` +
+        `      const resolved = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);\n` +
+        `      try { if (existsSync(fileURLToPath(resolved))) return { url: resolved.href, shortCircuit: true }; }\n` +
+        `      catch { }\n` +
+        `    }\n` +
+        `    throw err;\n` +
+        `  }\n` +
+        `}\n`,
+      "utf8",
+    );
+    await fs.writeFile(
+      registerPath,
+      `import { register } from "node:module";\nregister("./ts-hooks.mjs", import.meta.url);\n`,
+      "utf8",
+    );
+    await fs.writeFile(
+      childPath,
+      `import { linkGraph } from ${JSON.stringify(pathToFileURL(join(srcDir, "vault/link-graph.ts")).href)};\n` +
+        `const [agent, targets, project] = process.argv.slice(2);\n` +
+        `await linkGraph.link(agent, targets.split(","), project);\n`,
+      "utf8",
+    );
+
+    const runChild = (agent: string, targets: string): Promise<{ code: number; stderr: string }> =>
+      new Promise((done) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--experimental-strip-types",
+            "--no-warnings",
+            "--import",
+            registerPath,
+            childPath,
+            agent,
+            targets,
+            projectDir,
+          ],
+          { env: { ...process.env, OBAGENTS_VAULT_DIR: tmpRoot } },
+        );
+        let stderr = "";
+        child.stderr.on("data", (chunk) => {
+          stderr += String(chunk);
+        });
+        child.on("close", (code) => done({ code: code ?? -1, stderr }));
+        child.on("error", (err) => done({ code: -1, stderr: String(err) }));
+      });
+
+    const [first, second] = await Promise.all([
+      runChild("odba", "cursor"),
+      runChild("ada", "copilot"),
+    ]);
+    expect(`${first.code} ${first.stderr}`).toBe("0 ");
+    expect(`${second.code} ${second.stderr}`).toBe("0 ");
+
+    expect(await vaultGraph.getAgentsForProject(projectDir)).toEqual(
+      expect.arrayContaining(["odba", "ada"]),
+    );
+    expect(await vaultGraph.getTargetsForAgent("odba", projectDir)).toEqual(["cursor"]);
+    expect(await vaultGraph.getTargetsForAgent("ada", projectDir)).toEqual(["copilot"]);
+    const registry = await readRegistry();
+    expect(registry.agents["odba"]?.targets).toEqual(["cursor"]);
+    expect(registry.agents["ada"]?.targets).toEqual(["copilot"]);
+    expect((await doctor.checkLinkGraph({ projectDir })).clean).toBe(true);
+  }, 60000);
+
+  it("doctor reports clean after a normal link and repairs one command-level divergence", async () => {
+    const doctor = await import("../../src/vault/doctor.js");
+    const { projectVault } = await import("../../src/vault/project.js");
+    const { createDoctorCommand } = await import("../../src/commands/doctor.js");
+
+    await vaultGraph.link("odba", ["cursor"], projectDir);
+    expect((await doctor.checkLinkGraph({ projectDir })).clean).toBe(true);
+    expect(createDoctorCommand().helpInformation()).toContain("--fix");
+
+    // A hand-edited Project Config claims an agent that owns no vault state.
+    await projectVault.updateProjectConfig(projectDir, (config) => ({
+      ...config,
+      linkedAgents: [...config.linkedAgents, "ghost"],
+    }));
+    expect((await doctor.checkLinkGraph({ projectDir })).clean).toBe(false);
+
+    // One command repairs it.
+    const previousExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await createDoctorCommand().parseAsync(["--fix", "-p", projectDir], { from: "user" });
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+    expect((await doctor.checkLinkGraph({ projectDir })).clean).toBe(true);
+    expect(await vaultGraph.getAgentsForProject(projectDir)).not.toContain("ghost");
+  });
+});
+

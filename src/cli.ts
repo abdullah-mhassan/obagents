@@ -9,6 +9,7 @@ import { createEditCommand } from "./commands/edit.js";
 import { createLinkCommand } from "./commands/link.js";
 import { createUnlinkCommand } from "./commands/unlink.js";
 import { createDiffCommand } from "./commands/diff.js";
+import { createDoctorCommand } from "./commands/doctor.js";
 import { createSyncCommand } from "./commands/sync.js";
 
 import { createConsolidateCommand } from "./commands/consolidate.js";
@@ -32,6 +33,7 @@ export function createProgram(): Command {
   program.addCommand(createLinkCommand());
   program.addCommand(createUnlinkCommand());
   program.addCommand(createDiffCommand());
+  program.addCommand(createDoctorCommand());
   program.addCommand(createSyncCommand());
 
   program.addCommand(createConsolidateCommand());
