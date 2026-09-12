@@ -86,14 +86,14 @@ describe("project drift diff", () => {
   it("reports drifted with a diff when the block content changes", async () => {
     await seedLinkedProject(["generic"]);
     const path = genericMapper.filePath!(PROJECT);
-    const tampered = (await fs.readFile(path, "utf8")).replace("Hive", "Squad");
+    const tampered = (await fs.readFile(path, "utf8")).replace("OB Agents", "OB Squad");
     await fs.writeFile(path, tampered, "utf8");
 
     const { targets } = await diffProject(PROJECT);
     const generic = targets.find((t) => t.key === "generic");
     expect(generic?.status).toBe("drifted");
-    expect(generic?.diff).toContain("- # 🛡️ OB Agents Squad");
-    expect(generic?.diff).toContain("+ # 🛡️ OB Agents Hive");
+    expect(generic?.diff).toContain("OB Squad");
+    expect(generic?.diff).toContain("OB Agents");
   });
 
   it("reports missing when the file has no OB Agents block", async () => {
@@ -172,7 +172,7 @@ describe("fixDrift", () => {
     await vaultSyncEngine.linkAgent("odba", { targets: ["generic"], projectDir: PROJECT });
 
     const path = genericMapper.filePath!(PROJECT);
-    await fs.writeFile(path, (await fs.readFile(path, "utf8")).replace("Hive", "Squad"), "utf8");
+    await fs.writeFile(path, (await fs.readFile(path, "utf8")).replace("OB Agents", "OB Squad"), "utf8");
 
     const before = await diffProject(PROJECT);
     expect(before.targets.find((t) => t.key === "generic")?.status).toBe("drifted");

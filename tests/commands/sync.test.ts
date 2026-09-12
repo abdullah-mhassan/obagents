@@ -41,7 +41,7 @@ describe("sync (re-link across linkedProjects)", () => {
     await linkAgent("odba", { targets: ["generic"], projectDir: PROJECT_B });
 
     const fileA = join(PROJECT_A, "AGENT.md");
-    await fs.writeFile(fileA, (await fs.readFile(fileA, "utf8")).replace("Hive", "Squad"), "utf8");
+    await fs.writeFile(fileA, (await fs.readFile(fileA, "utf8")).replace("OB Agents", "OB Squad"), "utf8");
     expect((await diffProject(PROJECT_A)).targets.find((t) => t.key === "generic")?.status).toBe("drifted");
 
     const meta = await getAgentMeta("odba");

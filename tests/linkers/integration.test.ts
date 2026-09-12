@@ -55,11 +55,13 @@ describe("linker orchestrator (integration)", () => {
     expect(meta?.links.map((l) => l.projectDir)).toContain(projectA);
   });
 
-  it("writes the Hive Protocol into the generated roster", async () => {
+  it("writes the memory protocol into the generated roster", async () => {
     await linkAgent("dev", { projectDir: projectA, targets: ["cursor"] });
     const content = await readFile(join(projectA, ".cursor/rules/obagents.mdc"), "utf8");
-    expect(content).toContain("## Hive Protocol");
-    expect(content).toContain("consult_agent");
+    expect(content).toContain("## OB Agents — @dev");
+    expect(content).toContain("read_state");
+    expect(content).toContain("update_state");
+    expect(content).not.toContain("consult_agent");
   });
 
   it("re-linking is idempotent (no duplicate markers)", async () => {

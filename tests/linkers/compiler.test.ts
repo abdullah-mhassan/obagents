@@ -133,14 +133,18 @@ describe("compiler", () => {
     expect(brain1).toEqual(brain2);
   });
 
-  it("compileRosterContext compiles roster string with active and roster agents", async () => {
+  it("compileRosterContext compiles an adaptive mcp roster with memory instruction", async () => {
     await createAgent("r1");
     await createAgent("r2");
     const roster = await compileRosterContext(["r1", "r2"], "r1");
-    expect(roster).toContain("**Active Runtime Agent:** @r1");
+    expect(roster).toContain("(@r1 active)");
     expect(roster).toContain("@r1");
     expect(roster).toContain("@r2");
-    expect(roster).toContain("## Hive Protocol");
+    expect(roster).toContain("read_state");
+    expect(roster).toContain("update_state");
+    expect(roster).toContain("consult_agent");
+    expect(roster).not.toContain("Orchestrator");
+    expect(roster).not.toContain("Linked/Created");
   });
 
   it("appends extraSections cleanly before the runtime protocol section", async () => {
@@ -157,6 +161,83 @@ describe("compiler", () => {
     const soulIndex = compiled.content.indexOf("## SOUL");
     expect(soulIndex).toBeLessThan(extraIndex);
     expect(extraIndex).toBeLessThan(runtimeIndex);
+  });
+});
+
+describe("roster memory protocol (issue 01)", () => {
+  beforeEach(async () => {
+    await fresh();
+  });
+  afterEach(async () => {
+    overrideVaultRoot(null);
+    await new Promise((r) => setTimeout(r, 20));
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("mcp single-agent block instructs read_state + update_state within 400 bytes", async () => {
+    await createAgent("friday");
+    const block = await compileRosterContext(["friday"], "friday", { mode: "mcp" });
+    expect(block).toContain("read_state");
+    expect(block).toContain("update_state");
+    expect(block).toContain("memoryFull");
+    expect(block).toContain("@friday");
+    expect(block).not.toContain("consult_agent");
+    expect(block).not.toContain("load_agent_context");
+    expect(block).not.toContain("Orchestrator");
+    expect(block).not.toContain("Linked/Created");
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(400);
+  });
+
+  it("mcp multi-agent block keeps consult guidance within 600 bytes", async () => {
+    await createAgent("friday");
+    await createAgent("odba");
+    await createAgent("designer");
+    const block = await compileRosterContext(["friday", "odba", "designer"], "friday", {
+      mode: "mcp",
+    });
+    expect(block).toContain("read_state");
+    expect(block).toContain("update_state");
+    expect(block).toContain("memoryFull");
+    expect(block).toContain("consult_agent");
+    expect(block).toContain("load_agent_context");
+    expect(block).toContain("@odba");
+    expect(block).toContain("@designer");
+    expect(block).not.toContain("Orchestrator");
+    expect(block).not.toContain("Linked/Created");
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(600);
+  });
+
+  it("defaults to mcp mode and accepts the legacy extra-agents array", async () => {
+    await createAgent("friday");
+    const implicit = await compileRosterContext(["friday"], "friday");
+    const legacy = await compileRosterContext(["friday"], "friday", ["friday"]);
+    for (const block of [implicit, legacy]) {
+      expect(block).toContain("read_state");
+      expect(block).toContain("update_state");
+    }
+  });
+
+  it("passive roster omits the memory protocol (no duplication with the runtime protocol)", async () => {
+    await createAgent("friday");
+    await createAgent("odba");
+    const single = await compileRosterContext(["friday"], "friday", { mode: "passive" });
+    expect(single).not.toContain("update_state");
+    expect(single).not.toContain("read_state");
+    const multi = await compileRosterContext(["friday", "odba"], "friday", { mode: "passive" });
+    expect(multi).not.toContain("update_state");
+    expect(multi).toContain("consult_agent");
+    expect(multi).toContain("load_agent_context");
+  });
+
+  it("passive target content carries RUNTIME_PROTOCOL_SECTION exactly once", async () => {
+    await createAgent("golden");
+    await ensureProjectMemoryExists("golden", projectDir);
+    await targetAdapterEngine.applyTargets("golden", projectDir, ["generic"]);
+    const raw = await readFile(join(projectDir, "AGENT.md"), "utf8");
+    const inner = extractBlockContent(raw, "golden")!;
+    const hits = inner.match(/## OB Agents Runtime Protocol/g) ?? [];
+    expect(hits).toHaveLength(1);
+    expect(inner).toContain("update_state");
   });
 });
 
@@ -440,31 +521,42 @@ describe("passive compilation golden layout (generic target)", () => {
     );
     expect(raw).toMatch(/<!-- obagents:end -->\n$/);
 
-    // Passive layout = roster block + compiled agent triad.
+    // Passive layout = passive roster block + compiled agent triad.
     const inner = extractBlockContent(raw, "golden")!;
-    expect(inner).toContain("# 🛡️ OB Agents Hive");
-    expect(inner).toContain("**Active Runtime Agent:** @golden");
-    expect(inner).toContain("**Available Hive Members:**\n- @golden");
+    expect(inner).toContain("## OB Agents — @golden");
+    expect(inner).toContain("You are **@golden**.");
+    // No MCP memory protocol in passive mode: the runtime protocol below is its only copy.
+    expect(inner).not.toContain("Orchestrator");
+    expect(inner).not.toContain("Linked/Created");
     expect(inner).toContain("## SOUL\n\n# golden\n\n## Role\n\nA highly capable AI assistant.");
     expect(inner).toContain("## MEMORY\n\n# Working Memory");
     // A default (uncustomized) USER context is suppressed from passive output.
     expect(inner).not.toContain("## USER");
-    expect(inner).toContain("## Hive Protocol");
+    expect(inner).toContain("## OB Agents Runtime Protocol");
   });
 
   it("emits a stable block for two linked agents on the same passive target", async () => {
     await createAgent("second");
     await ensureProjectMemoryExists("second", passiveProj);
-    await targetAdapterEngine.applyTargets("golden", passiveProj, ["generic"]);
-    await targetAdapterEngine.applyTargets("second", passiveProj, ["generic"]);
+    // Production link flow passes the project roster + active agent explicitly.
+    await targetAdapterEngine.applyTargets("golden", passiveProj, ["generic"], {
+      rosterAgents: ["golden", "second"],
+      activeAgent: "golden",
+    });
+    await targetAdapterEngine.applyTargets("second", passiveProj, ["generic"], {
+      rosterAgents: ["golden", "second"],
+      activeAgent: "second",
+    });
 
     const raw = await readFile(join(passiveProj, "AGENT.md"), "utf8");
     const goldenInner = extractBlockContent(raw, "golden")!;
     const secondInner = extractBlockContent(raw, "second")!;
 
     // Each block carries its own roster (agent-scoped, not shared).
-    expect(goldenInner).toContain("**Active Runtime Agent:** @golden");
-    expect(secondInner).toContain("**Active Runtime Agent:** @second");
+    expect(goldenInner).toContain("## OB Agents — Hive (@golden active)");
+    expect(secondInner).toContain("## OB Agents — Hive (@second active)");
+    expect(goldenInner).toContain("@second");
+    expect(secondInner).toContain("@golden");
     expect(goldenInner).not.toContain("## SOUL\n\n# second");
     expect(secondInner).not.toContain("## SOUL\n\n# golden");
   });

@@ -4,4 +4,4 @@ export {
   compileRoster,
 } from "./compiler.js";
 
-export type { CompileRosterOptions } from "./compiler.js";
+export type { CompileRosterOptions, RosterMode } from "./compiler.js";

@@ -129,10 +129,16 @@ export class TargetAdapterEngine {
       projectDir,
       targets,
       async getRosterContent() {
-        return compileRosterContext(rosterAgents, activeAgent, { extraAgents: [agentName] });
+        return compileRosterContext(rosterAgents, activeAgent, {
+          extraAgents: [agentName],
+          mode: "mcp",
+        });
       },
       async getPassiveContent() {
-        const roster = await compileRosterContext(rosterAgents, activeAgent, { extraAgents: [agentName] });
+        const roster = await compileRosterContext(rosterAgents, activeAgent, {
+          extraAgents: [agentName],
+          mode: "passive",
+        });
         const compiled = await compileAgentContext(agentName, projectDir);
         return `${roster}\n\n${compiled.content}`;
       },

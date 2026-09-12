@@ -2,7 +2,6 @@ import { join } from "node:path";
 import { TRIAD_FILES } from "../utils/constants.js";
 import { getAgentDir, TEMPLATES_DIR } from "../utils/paths.js";
 import { projectVault } from "../vault/project.js";
-import { getAgentMeta } from "./metadata.js";
 import type { CompiledAgent } from "../linker/types.js";
 import { fs } from "../utils/fs.js";
 import { getDbPath } from "../memory/db.js";
@@ -183,8 +182,64 @@ export const HIVE_PROTOCOL_SECTION = `## Hive Protocol
 - Delegate only bounded tasks with a clear owner and expected outcome.
 - Reuse a teammate’s recorded findings; do not repeat completed investigation.`;
 
+/**
+ * Which target surface the roster block is compiled for.
+ *
+ * - `mcp`: compact block for MCP-capable targets. Carries the memory protocol
+ *   (`read_state` at session start, `update_state` after each completed task)
+ *   because nothing else on that surface states it.
+ * - `passive`: identity + consult guidance only. The passive assembly appends
+ *   the compiled agent triad including `RUNTIME_PROTOCOL_SECTION`, so shipping
+ *   the memory protocol here would duplicate it.
+ */
+export type RosterMode = "mcp" | "passive";
+
 export interface CompileRosterOptions {
   extraAgents?: string[];
+  mode?: RosterMode;
+}
+
+const MEMORY_PROTOCOL_PARAGRAPH = `Record durable outcomes with \`update_state\` (\`milestone\` | \`decision\` | \`bug-fixed\` | \`build-fixed\`) after each completed task, before reporting done. On \`memoryFull\`, consolidate first, then re-record.`;
+
+const CONSULT_GUIDANCE_LINES = [
+  "- `consult_agent(targetAgent, query)` — query another agent's memory.",
+  "- `load_agent_context(targetAgent)` — load another agent's SOUL/MEMORY/USER for @mentions.",
+  "- If a consult comes back sparse, report that and ask before delegating.",
+].join("\n");
+
+function buildSingleAgentRoster(active: string, mode: RosterMode): string {
+  const lines = [`## OB Agents — @${active}`, ``, `You are **@${active}**.`];
+  if (mode === "mcp") {
+    lines[2] += " Start each session with `read_state` to load SOUL, MEMORY and USER.";
+    lines.push(``, MEMORY_PROTOCOL_PARAGRAPH);
+  }
+  return lines.join("\n");
+}
+
+function buildMultiAgentRoster(active: string, teammates: string[], mode: RosterMode): string {
+  const lines = [
+    `## OB Agents — Hive (@${active} active)`,
+    ``,
+    mode === "mcp"
+      ? `You are **@${active}** (active agent). Start each session with \`read_state\`.`
+      : `You are **@${active}** (active agent).`,
+    `Also linked: ${teammates.map((t) => `@${t}`).join(", ")}.`,
+    ``,
+    CONSULT_GUIDANCE_LINES,
+  ];
+  if (mode === "mcp") {
+    lines.push(``, MEMORY_PROTOCOL_PARAGRAPH);
+  }
+  return lines.join("\n");
+}
+
+function buildEmptyRoster(mode: RosterMode): string {
+  const lines = [`## OB Agents — Hive`, ``, `No agents are linked to this project yet.`];
+  if (mode === "mcp") {
+    lines[2] += " Start each session with `read_state`.";
+    lines.push(``, MEMORY_PROTOCOL_PARAGRAPH);
+  }
+  return lines.join("\n");
 }
 
 export async function compileRosterContext(
@@ -193,37 +248,18 @@ export async function compileRosterContext(
   options?: CompileRosterOptions | string[],
 ): Promise<string> {
   const extraAgents = Array.isArray(options) ? options : options?.extraAgents ?? [];
+  const mode: RosterMode = Array.isArray(options) ? "mcp" : options?.mode ?? "mcp";
   const allAgents = Array.from(new Set([...rosterAgents, ...extraAgents]));
   const effectiveActive = activeAgent ?? (allAgents.length > 0 ? allAgents[0] : undefined);
 
-  let roster = `# 🛡️ OB Agents Hive\n\n`;
-  roster += `You are operating in a multi-agent environment managed by the OB Agents CLI.\n`;
-  roster += `Instead of loading massive system prompts directly, you are the Orchestrator.\n`;
-  roster += `If the user @mentions a specific agent, or asks for help from a specific agent, you MUST use the \`load_agent_context\` MCP tool to dynamically retrieve their rules, persona, and memory before responding. Pass the agent name WITHOUT the leading '@' (e.g. targetAgent: "odba").\n\n`;
-
-  if (effectiveActive) {
-    roster += `**Active Runtime Agent:** @${effectiveActive}\n`;
-    roster += `*(If no other agent is mentioned, you should assume the persona and rules of the Active Runtime Agent by loading their context immediately.)*\n\n`;
-  } else {
-    roster += `**Active Runtime Agent:** None set. (Act as a neutral orchestrator unless instructed otherwise).\n\n`;
+  if (!effectiveActive) {
+    return buildEmptyRoster(mode);
   }
-
-  roster += `**Available Hive Members:**\n`;
-  if (allAgents.length === 0) {
-    roster += `- No agents currently linked to this project.\n`;
-  } else {
-    for (const agent of allAgents) {
-      const meta = await getAgentMeta(agent);
-      const dateStr = meta?.createdAt
-        ? ` (Linked/Created: ${new Date(meta.createdAt).toISOString().split("T")[0]})`
-        : "";
-      roster += `- @${agent}${dateStr}\n`;
-    }
+  const teammates = allAgents.filter((agent) => agent !== effectiveActive);
+  if (teammates.length === 0) {
+    return buildSingleAgentRoster(effectiveActive, mode);
   }
-
-  roster += `\n${HIVE_PROTOCOL_SECTION}`;
-
-  return roster;
+  return buildMultiAgentRoster(effectiveActive, teammates, mode);
 }
 
 export async function compileRoster(
