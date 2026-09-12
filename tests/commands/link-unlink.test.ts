@@ -160,4 +160,125 @@ describe("CLI Commands: link and unlink (In-Memory)", () => {
 
     expect(process.exitCode).toBe(1);
   });
+
+  it("links from a subdirectory into the ancestor project root", async () => {
+    const sub = join(projectDir, "sub");
+    await memFS.mkdir(sub);
+
+    await linkAgent("dev-agent", { targets: ["generic"], dryRun: false, projectDir });
+
+    const outcome = await linkAgent("dev-agent", { targets: ["cursor"], dryRun: false, projectDir: sub });
+
+    // One canonical project dir for both stores.
+    expect(outcome.projectDir).toBe(projectDir);
+    const config = await projectVault.getProjectConfig(projectDir);
+    expect(config.linkedAgents).toEqual(["dev-agent"]);
+    expect(memFS.existsSync(join(sub, ".obagents-project.json"))).toBe(false);
+
+    // Reachable from the root: targets, files, and activation agree.
+    expect(await vaultSyncEngine.getTargetsForAgent("dev-agent", projectDir)).toEqual(
+      expect.arrayContaining(["generic", "cursor"]),
+    );
+    expect(memFS.existsSync(join(projectDir, "AGENT.md"))).toBe(true);
+    expect(memFS.existsSync(join(projectDir, ".cursor/rules/obagents.mdc"))).toBe(true);
+    await expect(
+      vaultSyncEngine.activateAgent("dev-agent", projectDir),
+    ).resolves.toBeUndefined();
+
+    // Unlink from the root cleans everything the sub-link wrote.
+    await unlinkAgent("dev-agent", { targets: ["generic", "cursor"], dryRun: false, projectDir });
+    expect(memFS.existsSync(join(projectDir, "AGENT.md"))).toBe(false);
+    expect(memFS.existsSync(join(projectDir, ".cursor/rules/obagents.mdc"))).toBe(false);
+    expect(await vaultSyncEngine.getTargetsForAgent("dev-agent", projectDir)).toEqual([]);
+  });
+
+  it("link --target is repeatable: two flags link both targets", async () => {
+    const origCwd = process.cwd;
+    process.cwd = () => projectDir;
+    try {
+      const program = new Command();
+      program.exitOverride();
+      program.addCommand(createLinkCommand());
+      process.exitCode = 0;
+      await program.parseAsync(
+        ["link", "dev-agent", "--target", "cursor", "--target", "generic"],
+        { from: "user" },
+      );
+    } finally {
+      process.cwd = origCwd;
+    }
+
+    expect(process.exitCode).toBe(0);
+    expect(memFS.existsSync(join(projectDir, ".cursor/rules/obagents.mdc"))).toBe(true);
+    expect(memFS.existsSync(join(projectDir, "AGENT.md"))).toBe(true);
+  });
+
+  it("link --target accepts comma-separated targets", async () => {
+    const origCwd = process.cwd;
+    process.cwd = () => projectDir;
+    try {
+      const program = new Command();
+      program.exitOverride();
+      program.addCommand(createLinkCommand());
+      process.exitCode = 0;
+      await program.parseAsync(["link", "dev-agent", "--target", "cursor,generic"], { from: "user" });
+    } finally {
+      process.cwd = origCwd;
+    }
+
+    expect(process.exitCode).toBe(0);
+    expect(memFS.existsSync(join(projectDir, ".cursor/rules/obagents.mdc"))).toBe(true);
+    expect(memFS.existsSync(join(projectDir, "AGENT.md"))).toBe(true);
+  });
+
+  it("unlink --target is repeatable: two flags unlink both targets", async () => {
+    await linkAgent("dev-agent", { targets: ["cursor", "generic"], dryRun: false, projectDir });
+
+    const origCwd = process.cwd;
+    process.cwd = () => projectDir;
+    try {
+      const program = new Command();
+      program.exitOverride();
+      program.addCommand(createUnlinkCommand());
+      process.exitCode = 0;
+      await program.parseAsync(
+        ["unlink", "dev-agent", "--target", "cursor", "--target", "generic"],
+        { from: "user" },
+      );
+    } finally {
+      process.cwd = origCwd;
+    }
+
+    expect(process.exitCode).toBe(0);
+    expect(memFS.existsSync(join(projectDir, ".cursor/rules/obagents.mdc"))).toBe(false);
+    expect(memFS.existsSync(join(projectDir, "AGENT.md"))).toBe(false);
+  });
+
+  it("link --project targets an explicit project directory", async () => {
+    const origCwd = process.cwd;
+    process.cwd = () => "/virtual/elsewhere";
+    try {
+      const program = new Command();
+      program.exitOverride();
+      program.addCommand(createLinkCommand());
+      process.exitCode = 0;
+      await program.parseAsync(
+        ["link", "dev-agent", "--target", "generic", "--project", projectDir],
+        { from: "user" },
+      );
+    } finally {
+      process.cwd = origCwd;
+    }
+
+    expect(process.exitCode).toBe(0);
+    expect(memFS.existsSync(join(projectDir, "AGENT.md"))).toBe(true);
+    expect(memFS.existsSync(join("/virtual/elsewhere", ".obagents-project.json"))).toBe(false);
+  });
+
+  it("link help documents repeatable --target and --project", () => {
+    const help = createLinkCommand().helpInformation();
+    expect(help).toContain("--target");
+    expect(help).toMatch(/repeatable/i);
+    expect(help).toContain("--project");
+  });
 });

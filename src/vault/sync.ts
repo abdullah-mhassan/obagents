@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import type { AdapterResult } from "../linker/types.js";
 import { targetAdapterEngine, TargetAdapterEngine } from "../linker/engine.js";
 import { agentExists } from "./agent.js";
@@ -113,12 +112,23 @@ export class VaultSyncEngine {
     private graph: LinkGraph = vaultGraph,
   ) {}
 
+  /**
+   * One canonical directory per project: the discovered ancestor root when
+   * the caller sits inside a linked project, otherwise the resolved
+   * directory itself. Both the project-side (Project Config) and agent-side
+   * (Agent Metadata) stores key on it, so a link from a subdirectory is
+   * reachable from the root.
+   */
+  private canonicalProjectDir(input?: string): string {
+    return projectVault.resolveCanonicalProjectDir(input ?? process.cwd());
+  }
+
   async linkAgent(name: string, options: LinkOptions): Promise<LinkOutcome> {
     if (!agentExists(name)) {
       throw new Error(`Agent "${name}" does not exist. Run: obagents create ${name}`);
     }
 
-    const projectDir = resolve(options.projectDir ?? process.cwd());
+    const projectDir = this.canonicalProjectDir(options.projectDir);
     const targets = resolveLinkingTargets(options.targets);
     const warnings: string[] = [];
 
@@ -273,7 +283,7 @@ export class VaultSyncEngine {
       throw new Error(`Agent "${name}" does not exist. Run: obagents create ${name}`);
     }
 
-    const projectDir = resolve(options.projectDir ?? process.cwd());
+    const projectDir = this.canonicalProjectDir(options.projectDir);
     const targets = resolveTargets(options.targets);
 
     const linkedAgents = await this.graph.getAgentsForProject(projectDir);
@@ -407,7 +417,7 @@ export class VaultSyncEngine {
       throw new Error(`Agent "${name}" does not exist. Run: obagents create ${name}`);
     }
 
-    const normDir = resolve(projectDir);
+    const normDir = this.canonicalProjectDir(projectDir);
     const linkedAgents = await this.getAgentsForProject(normDir);
     if (!linkedAgents.includes(name)) {
       throw new Error(`Agent "${name}" is not linked to this project.`);

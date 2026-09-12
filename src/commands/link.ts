@@ -5,6 +5,27 @@ import { sanitizeName } from "./create.js";
 import { logger } from "../utils/logger.js";
 import { runCommand, selectAgent, fail, assertInteractive } from "./runner.js";
 
+export function collectTarget(value: string, previous: string[]): string[] {
+  return [...(previous ?? []), value];
+}
+
+/**
+ * Parses the repeatable `--target` flag into a de-duplicated Target list.
+ * Accepts `--target cursor --target generic` and comma-separated
+ * `--target cursor,generic` forms. Returns undefined when nothing was passed
+ * so the caller falls back to the interactive multi-select.
+ */
+export function parseTargetOption(input?: string | string[]): string[] | undefined {
+  if (!input) return undefined;
+  const list = Array.isArray(input) ? input : [input];
+  const parsed = list
+    .flatMap((entry) => entry.split(","))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (parsed.length === 0) return undefined;
+  return [...new Set(parsed)];
+}
+
 export function createLinkCommand(): Command {
   const command = new Command("link");
 
@@ -13,18 +34,23 @@ export function createLinkCommand(): Command {
   command
     .description("Inject the compiled agent configuration into the target tool's settings in the current directory.")
     .argument("[agent]", "The name of the agent to link.")
-    .option("-t, --target <tool>", `Specific tool to target (${supported}). If omitted, prompts interactively.`)
-
+    .option(
+      "-t, --target <target>",
+      `Target to link (${supported}). Repeatable and comma-separated: --target cursor --target generic, or --target cursor,generic. If omitted, prompts interactively.`,
+      collectTarget,
+      [] as string[],
+    )
+    .option("-p, --project <path>", "Project directory to link into. Defaults to the current directory; a subdirectory resolves to its ancestor project root.")
     .option("--dry-run", "Show what would be written without making changes.", false)
     .option("-f, --force", "Overwrite conflicting non-OB Agents content.", false)
     .option("--replace", "Replace existing target set instead of unioning.", false)
     .action(
-      runCommand(async (providedAgent: string | undefined, options: { target?: string; dryRun?: boolean; force?: boolean; replace?: boolean }) => {
+      runCommand(async (providedAgent: string | undefined, options: { target?: string | string[]; project?: string; dryRun?: boolean; force?: boolean; replace?: boolean }) => {
         const agent = sanitizeName(providedAgent ?? (await selectAgent("Select an agent to link:")));
 
-        let targets: string[] | undefined = undefined;
-        if (!options.target) {
-          assertInteractive("pass --target <tool> (or run interactively)");
+        let targets = parseTargetOption(options.target);
+        if (!targets) {
+          assertInteractive("pass --target <target> (or run interactively)");
           targets = await checkbox({
             message: "Select target tools to link:",
             choices: listSupportedTargets().map((t) => ({ name: t, value: t })),
@@ -36,7 +62,8 @@ export function createLinkCommand(): Command {
 
         try {
           const outcome = await vaultSyncEngine.linkAgent(agent, {
-            targets: targets || (options.target ? [options.target] : []),
+            targets,
+            projectDir: options.project,
             dryRun: options.dryRun,
             force: options.force,
             replace: options.replace,

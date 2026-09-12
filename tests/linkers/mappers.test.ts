@@ -146,6 +146,41 @@ describe("createMarkdownMapper (generic / AGENT.md)", () => {
   });
 });
 
+describe("removeBlock byte preservation", () => {
+  it("leaves unrelated blank runs untouched (no global collapse)", () => {
+    const block = buildBlock("brain", "agent");
+    const existing = `# Title\n\n\n\nBody under triple blanks\n\n${block}\n` + "tail\n";
+    expect(removeBlock(existing, "agent")).toBe(
+      "# Title\n\n\n\nBody under triple blanks\n\ntail\n",
+    );
+  });
+
+  it("preserves leading indentation and the trailing newline", () => {
+    const block = buildBlock("brain", "agent");
+    const existing = `  indented first line\nsecond\n\n${block}\n`;
+    expect(removeBlock(existing, "agent")).toBe("  indented first line\nsecond\n");
+  });
+
+  it("preserves a missing trailing newline instead of adding one", () => {
+    const block = buildBlock("brain", "agent");
+    const existing = `# Title\n\n${block}\n` + "tail without newline";
+    expect(removeBlock(existing, "agent")).toBe("# Title\n\ntail without newline");
+  });
+
+  it("handles CRLF files without mixing line endings", () => {
+    const block = buildBlock("brain", "agent").replaceAll("\n", "\r\n");
+    const existing = `# Title\r\n\r\n${block}\r\n\r\ntail\r\n`;
+    const cleaned = removeBlock(existing, "agent");
+    expect(cleaned).toBe("# Title\r\n\r\ntail\r\n");
+    expect(cleaned).not.toMatch(/[^\r]\n/);
+  });
+
+  it("is a no-op when the agent has no block", () => {
+    const existing = "# Title\n\n\n\nkeep me\n";
+    expect(removeBlock(existing, "agent")).toBe(existing);
+  });
+});
+
 import { pathResolver } from "../../src/utils/paths.js";
 const kiloMapper = createMapper(DESCRIPTORS.find((d) => d.key === "kilo")!);
 
@@ -201,6 +236,49 @@ describe("createMarkdownMapper with frontmatter (cursor)", () => {
     const cursorMcpPath = pathResolver.getCursorMcpPath();
     const mcp = JSON.parse(await memFS.readFile(cursorMcpPath));
     expect(mcp.mcpServers[getProjectMcpServerName(PROJECT)]).toBeDefined();
+  });
+
+  it("merges user-edited frontmatter instead of duplicating it", async () => {
+    let context = createFakeContext("agent", PROJECT, "v1");
+    await cursorMapper.apply(context);
+    const path = `${PROJECT}/.cursor/rules/obagents.mdc`;
+    const edited = (await memFS.readFile(path)).replace(
+      "alwaysApply: true",
+      "alwaysApply: false\ndescription: custom wording",
+    );
+    await memFS.writeFile(path, edited);
+
+    context = createFakeContext("agent", PROJECT, "v2");
+    await cursorMapper.apply(context);
+    const content = await memFS.readFile(path);
+    expect(content.split("---").length - 1).toBe(2);
+    expect(content).toContain("alwaysApply: false");
+    expect(content).toContain("description: custom wording");
+    expect(content).toContain("v2");
+    expect(content).not.toContain("v1");
+  });
+
+  it("preserves edited frontmatter byte-for-byte on remove", async () => {
+    const path = `${PROJECT}/.cursor/rules/obagents.mdc`;
+    const frontmatter = "---\ndescription: custom wording\nalwaysApply: false\n---";
+    await memFS.writeFile(path, `${frontmatter}\n\n# notes\n\n${buildBlock("brain", "agent")}\n`);
+    const context = createFakeContext("agent", PROJECT, "brain");
+    await cursorMapper.remove(context, { agentName: "agent" });
+    expect(await memFS.readFile(path)).toBe(`${frontmatter}\n\n# notes\n`);
+  });
+
+  it("preserves CRLF user content on remove", async () => {
+    const path = `${PROJECT}/AGENT.md`;
+    await memFS.writeFile(
+      path,
+      "# Title\r\n\r\n" + buildBlock("brain", "agent").replaceAll("\n", "\r\n") + "\r\n",
+    );
+    const context = createFakeContext("agent", PROJECT, "brain");
+    await genericMapper.remove(context, { agentName: "other" });
+    // Wrong agent name: nothing to remove, file untouched.
+    expect(await memFS.readFile(path)).toContain("brain");
+    await genericMapper.remove(context, { agentName: "agent" });
+    expect(await memFS.readFile(path)).toBe("# Title\r\n");
   });
 });
 

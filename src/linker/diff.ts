@@ -1,7 +1,8 @@
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fs } from "../utils/fs.js";
 import { DESCRIPTORS } from "./mappers/declarations.js";
 import { vaultSyncEngine } from "../vault/sync.js";
+import { projectVault } from "../vault/project.js";
 import { parseJsonc, type McpFormat } from "./mcp.js";
 import { targetAdapterEngine, getAgentMcpConfig, unifiedDiff, type DriftStatus } from "./engine.js";
 
@@ -19,6 +20,13 @@ export interface TargetDrift {
 export interface ProjectDrift {
   projectDir: string;
   targets: TargetDrift[];
+  /**
+   * Agents the Link Graph lists for this project (the Roster). When this is
+   * non-empty but `targets` is empty, the graph claims links that cannot be
+   * inspected — callers must fail loudly (non-zero exit naming the repair
+   * command) instead of reporting a clean bill of health.
+   */
+  rosterAgents: string[];
 }
 
 import { adapters } from "./adapters/mcp.js";
@@ -38,12 +46,12 @@ function checkMcpRegistration(
 }
 
 export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
-  const dir = resolve(projectDir ?? process.cwd());
+  const dir = projectVault.resolveCanonicalProjectDir(projectDir ?? process.cwd());
   const rosterAgents = await vaultSyncEngine.getAgentsForProject(dir);
   const activeAgent = (await vaultSyncEngine.getActiveAgentForProject(dir)) ?? rosterAgents[0];
 
   if (!activeAgent) {
-    return { projectDir: dir, targets: [] };
+    return { projectDir: dir, targets: [], rosterAgents };
   }
 
   const registeredTargetKeys = await vaultSyncEngine.getTargetsForAgent(activeAgent, dir);
@@ -145,7 +153,7 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
     });
   }
 
-  return { projectDir: dir, targets };
+  return { projectDir: dir, targets, rosterAgents };
 }
 
 export interface FixResult {
@@ -154,7 +162,7 @@ export interface FixResult {
 }
 
 export async function fixDrift(projectDir?: string): Promise<FixResult> {
-  const dir = resolve(projectDir ?? process.cwd());
+  const dir = projectVault.resolveCanonicalProjectDir(projectDir ?? process.cwd());
   const { targets } = await diffProject(dir);
   const activeAgent = (await vaultSyncEngine.getActiveAgentForProject(dir)) ?? (await vaultSyncEngine.getAgentsForProject(dir))[0] ?? "hive";
 

@@ -60,6 +60,19 @@ export class ProjectVault {
     return { path, hash, rootDir };
   }
 
+  /**
+   * The one canonical directory for a project: the discovered ancestor root
+   * when the directory sits inside a linked project, otherwise the resolved
+   * directory itself. Every link-graph store (Project Config on the project
+   * side, Agent Metadata on the agent side) and every target file write must
+   * key on this directory, so linking from a subdirectory stays reachable
+   * from the root (activate/unlink/diff agree).
+   */
+  resolveCanonicalProjectDir(projectDir: string): string {
+    const resolved = resolve(projectDir);
+    return this.findProjectRoot(resolved) ?? resolved;
+  }
+
   private getProjectConfigPath(projectDir: string): string {
     const rootDir = this.findProjectRoot(projectDir);
     return join(rootDir ?? projectDir, PROJECT_CONFIG_FILE);
@@ -178,6 +191,10 @@ export function getProjectHash(projectDir: string): string {
 
 export function findProjectRoot(dir: string): string | null {
   return projectVault.findProjectRoot(dir);
+}
+
+export function resolveCanonicalProjectDir(projectDir: string): string {
+  return projectVault.resolveCanonicalProjectDir(projectDir);
 }
 
 export function getProjectConfig(projectDir: string): Promise<ProjectConfig> {

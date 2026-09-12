@@ -16,9 +16,22 @@ export function createDiffCommand(): Command {
     .option("--fix", "Re-link any drifted or missing targets to bring them back in sync. No-op when everything is already in sync.", false)
     .action(
       runCommand(async (options: { project?: string; fix?: boolean }) => {
-        const { projectDir, targets } = await diffProject(options.project);
+        const { projectDir, targets, rosterAgents } = await diffProject(options.project);
 
         if (targets.length === 0) {
+          if (rosterAgents.length > 0) {
+            // The Link Graph claims links (a Roster exists) but none of them
+            // can be inspected — e.g. the agent side keys a subdirectory while
+            // the project side lives at the root. A CI gate must not pass on
+            // this state, so fail loudly and name the repair command.
+            logger.error(
+              `Project in ${projectDir} claims linked agents (${rosterAgents.join(", ")}) ` +
+                `but no linked targets could be inspected. The Link Graph disagrees with the agent stores. ` +
+                `Run "obagents doctor --fix" to reconcile the Link Graph.`,
+            );
+            process.exitCode = 1;
+            return;
+          }
           logger.info(`No linked OB Agents targets found in ${projectDir}.`);
           return;
         }

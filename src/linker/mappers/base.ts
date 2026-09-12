@@ -58,8 +58,11 @@ export function createMarkdownMapper(options: MarkdownMapperOptions): TargetAdap
       const existing = await fs.readFile(filePath, "utf8");
       action = blockNeedsReplacement(existing, context.agentName) ? "updated" : "modified";
 
-      const updated = modifyPreservingPrefix(existing, prefix, (body) =>
-        blocks.injectBlock(body, block, context.agentName),
+      const updated = modifyPreservingPrefix(
+        existing,
+        prefix,
+        (body) => blocks.injectBlock(body, block, context.agentName),
+        { reapplyPrefix: true },
       );
 
       await fs.writeFile(filePath, ensureTrailingNewline(updated), "utf8");
@@ -85,14 +88,21 @@ export function createMarkdownMapper(options: MarkdownMapperOptions): TargetAdap
         return { cleaned: true };
       }
       let isEmpty = false;
-      const final = modifyPreservingPrefix(existing, prefix, (body) => {
-        let remaining = blocks.removeBlock(body, agentName);
-        if (removeLegacy) {
-          remaining = blocks.removeLegacyBlock(remaining);
-        }
-        isEmpty = remaining.trim().length === 0;
-        return remaining;
-      });
+      const final = modifyPreservingPrefix(
+        existing,
+        prefix,
+        (body) => {
+          let remaining = blocks.removeBlock(body, agentName);
+          if (removeLegacy) {
+            remaining = blocks.removeLegacyBlock(remaining);
+          }
+          isEmpty = remaining.trim().length === 0;
+          return remaining;
+        },
+        // Unlink never resurrects frontmatter: a user-edited (or deleted)
+        // prefix stays exactly as the user left it.
+        { reapplyPrefix: false },
+      );
       if (isEmpty) {
         await fs.rm(filePath, { force: true });
       } else {
@@ -112,14 +122,29 @@ export function createMarkdownMapper(options: MarkdownMapperOptions): TargetAdap
   };
 }
 
-function stripPrefix(content: string, prefix: string): string | null {
-  if (!prefix) return null;
-  const trimmed = content.replace(/^\s+/, "");
-  if (trimmed.startsWith(prefix.replace(/\s+$/, ""))) {
-    const after = trimmed.slice(prefix.replace(/\s+$/, "").length);
-    return after.replace(/^\s+/, "");
-  }
-  return null;
+interface SplitFrontmatter {
+  leading: string;
+  frontmatter: string;
+  separator: string;
+  body: string;
+}
+
+/**
+ * Splits an existing leading `---` frontmatter section (canonical or
+ * user-edited) from the rest of the file, preserving every byte of it. The
+ * section is recognized structurally (a `---`-delimited section at the top of
+ * the file), never by equality with the canonical prefix — so a user's edits
+ * to description/globs survive re-linking instead of being duplicated by a
+ * re-prepended canonical copy.
+ */
+function splitFrontmatter(content: string): SplitFrontmatter | null {
+  const match = /^\s*(---\r?\n[\s\S]*?\r?\n---)/.exec(content);
+  if (!match?.[1]) return null;
+  const frontmatter = match[1];
+  const leading = match[0].slice(0, match[0].length - frontmatter.length);
+  const after = content.slice(match[0].length);
+  const separator = /^(?:[ \t]*\r?\n)+/.exec(after)?.[0] ?? "";
+  return { leading, frontmatter, separator, body: after.slice(separator.length) };
 }
 
 function ensureTrailingNewline(text: string): string {
@@ -135,11 +160,28 @@ function hasOtherBlockOrUserContent(existing: string, agentName: string): boolea
   return afterTarget.trim().length > 0;
 }
 
-function modifyPreservingPrefix(existing: string, prefix: string | undefined, modifier: (body: string) => string): string {
+function modifyPreservingPrefix(
+  existing: string,
+  prefix: string | undefined,
+  modifier: (body: string) => string,
+  options: { reapplyPrefix?: boolean } = {},
+): string {
   const p = prefix ?? "";
-  const body = p ? (stripPrefix(existing, p) ?? existing) : existing;
-  const updatedBody = modifier(body);
-  return p ? `${p}\n\n${updatedBody}` : updatedBody;
+  if (!p) {
+    return modifier(existing);
+  }
+  const split = splitFrontmatter(existing);
+  if (!split) {
+    const updatedBody = modifier(existing);
+    // Link heals a missing section by re-applying the canonical prefix;
+    // unlink leaves the file without one.
+    return options.reapplyPrefix === false ? updatedBody : `${p}\n\n${updatedBody}`;
+  }
+  const updatedBody = modifier(split.body);
+  if (options.reapplyPrefix === false) {
+    return `${split.leading}${split.frontmatter}${split.separator}${updatedBody}`;
+  }
+  return `${split.leading}${split.frontmatter}\n\n${updatedBody}`;
 }
 
 export interface MarkdownMcpDescriptor {
