@@ -8,6 +8,7 @@ import { aiderDescriptor } from "./aider.js";
 import { codexMcpArgs, runCodexCapture } from "../codex-cli.js";
 
 import { parseJsonc, resolveBinaryCommand } from "../mcp.js";
+import { getProjectMcpServerName, getProjectMcpServerArgs } from "../mcp-naming.js";
 import { parse as parseTree, modify, applyEdits } from "jsonc-parser";
 
 const CLAUDE_SETTINGS_FORMATTING = { insertSpaces: true, tabSize: 2, eol: "\n" };
@@ -83,6 +84,28 @@ export async function runCodexMcp(
   cwd: string = process.cwd(),
 ): Promise<void> {
   await runCodexCapture(args, cwd);
+}
+
+/**
+ * Remove one Codex MCP registration, treating "already absent" as success:
+ * when `remove` fails, a follow-up `get` distinguishes a missing entry
+ * (resolve cleanly) from a real removal failure (rethrow).
+ */
+export async function removeCodexRegistration(serverName: string, projectDir: string): Promise<void> {
+  try {
+    const args = await codexMcpArgs(["mcp", "remove", serverName], projectDir);
+    await runCodexMcp(args, projectDir);
+  } catch (err) {
+    try {
+      const getArgs = await codexMcpArgs(["mcp", "get", serverName], projectDir);
+      await runCodexMcp(getArgs, projectDir);
+    } catch {
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error(`Codex MCP removal failed: ${msg}`);
+    throw new Error(`Codex MCP removal failed: ${msg}`);
+  }
 }
 
 export const DESCRIPTORS: MapperDescriptor[] = [
@@ -177,20 +200,22 @@ export const DESCRIPTORS: MapperDescriptor[] = [
     relativePath: ".codex/AGENTS.md",
     owned: true,
     checkDrift: async (projectDir: string) => {
+      const serverName = getProjectMcpServerName(projectDir);
       try {
-        const args = await codexMcpArgs(["mcp", "get", "obagents"], projectDir);
+        const args = await codexMcpArgs(["mcp", "get", serverName], projectDir);
         await runCodexMcp(args, projectDir);
         return { status: "in-sync" };
       } catch {
-        return { status: "missing", diff: "Codex MCP server 'obagents' is not registered" };
+        return { status: "missing", diff: `Codex MCP server '${serverName}' is not registered` };
       }
     },
     afterWrite: async (projectDir: string, agentName: string, options?: MapperWriteOptions) => {
       if (!options?.dryRun) {
         const bin = resolveBinaryCommand();
+        const serverName = getProjectMcpServerName(projectDir);
         try {
           const args = await codexMcpArgs(
-            ["mcp", "add", "obagents", "--", bin, "serve"],
+            ["mcp", "add", serverName, "--", bin, ...getProjectMcpServerArgs(projectDir)],
             projectDir,
           );
           await runCodexMcp(args, projectDir);
@@ -202,8 +227,22 @@ export const DESCRIPTORS: MapperDescriptor[] = [
         }
       }
     },
-    afterClean: async (_projectDir: string, _options?: MapperCleanOptions) => {
-      // User-scope Codex gateway is preserved when unlinking an agent
+    afterClean: async (projectDir: string, options?: MapperCleanOptions) => {
+      if (options?.dryRun) return;
+      // The Codex entry is per-project and shared by the project's roster:
+      // keep it while another linked agent still needs it (unless forced).
+      if (!options?.forceCleanMcp && options?.otherAgentHasTarget) return;
+      const serverName = getProjectMcpServerName(projectDir);
+      await removeCodexRegistration(serverName, projectDir);
+      // Best-effort: retire the pre-per-project bare entry older versions
+      // registered. A failure here must not fail the unlink itself.
+      try {
+        await removeCodexRegistration("obagents", projectDir);
+      } catch (err) {
+        logger.warning(
+          `Legacy Codex MCP entry "obagents" could not be removed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     },
   },
   {

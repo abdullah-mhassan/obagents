@@ -23,10 +23,10 @@ OB Agents maintains a single **Vault** for each AI agent's brain — personality
 ## Features
 
 - **Vault** — centralized storage (`~/.obagents`) for every agent's persona, memory, and skills.
-- **Per-project isolation** — each agent's target integrations and working memory are tracked and scoped per project directory.
+- **Per-project isolation** — each agent's target integrations and working memory are tracked and scoped per project directory. Every MCP-capable target gets one entry per project (`obagents-<projectHash>` pinned via `serve --project <dir>`), so two projects sharing a target never re-point each other's routing, and `unlink` retracts exactly the entry `link` wrote.
 - **Transactional failure-safety** — link/unlink mutations apply target adapters first with automatic rollback on error, and only commit graph metadata on success.
 - **Passive layer** — auto-injects agent state into IDE/CLI config files across a verified 8-target core (`claude-code`, `cursor`, `codex`, `opencode`, `antigravity`, `copilot`, `command-code`, and a passive `AGENT.md` fallback). Passive targets receive the full compiled active-agent state — `SOUL`, project-scoped `MEMORY`, and `USER` context. (Demoted targets like windsurf/roo/kilo remain **unlink-only**: `unlink` can still clean up legacy wiring, but nothing new is ever written for them.)
-- **Active layer** — a live, project-aware MCP gateway (`obagents serve`) for dynamic read/write/search by GUI and CLI tools.
+- **Active layer** — a live, project-aware MCP gateway (`obagents serve --project <dir>`) for dynamic read/write/search by GUI and CLI tools. `diff` and `gateway status` check the same per-project entry, so they always agree.
 - **Hive orchestration** — spawn, link, and consult sub-agents autonomously via project-aware MCP tools. See the [Hive guide](docs/hive.md).
 - **Deep memory** — a SQLite FTS5 backend tracking historical tasks, skills, and project-scoped memory consolidation.
 
@@ -116,7 +116,7 @@ OB Agents/
 | `obagents diff` | Show drift between linked files and the freshly compiled state |
 | `obagents consolidate <agent>` | Consolidate overflow working memory into long-term storage |
 | `obagents serve` | Run the MCP stdio server gateway (Active Layer) |
-| `obagents gateway <cmd>` | Manage global MCP registration (`install`, `status`, `uninstall`) |
+| `obagents gateway <cmd>` | Manage per-project MCP registration (`install`, `status`, `uninstall`) |
 | `obagents edit <agent> <file>` | Open soul/memory/user in `$EDITOR` |
 | `obagents activate <agent>` | Set the active runtime agent for the Hive in a project |
 | `obagents delete <agent>` | Delete an agent from the vault entirely |

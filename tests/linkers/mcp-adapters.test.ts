@@ -44,6 +44,24 @@ describe("MCP Format Adapters", () => {
       expect(res.status).toBe("drifted");
       expect(res.diff).toContain("obagents-swe-123456");
     });
+    it("preserves a sibling project's per-project entry on inject and in checkRegistration", () => {
+      const sibling = "obagents-0123456789ab";
+      const config = {
+        mcpServers: {
+          [sibling]: { command: "obagents", args: ["serve", "--project", "/sibling"] },
+        },
+      };
+      const result = adapter.inject(config, "obagents-abcdef012345", command, args);
+      expect(result.mcpServers[sibling]).toBeDefined();
+      expect(result.mcpServers["obagents-abcdef012345"]).toBeDefined();
+      const res = adapter.checkRegistration(
+        result,
+        "obagents-abcdef012345",
+        command,
+        args,
+      );
+      expect(res.status).toBe("in-sync");
+    });
   });
 
   describe("servers format (GitHub Copilot)", () => {

@@ -8,8 +8,9 @@ import {
 } from "../utils/constants.js";
 import { DESCRIPTORS } from "./mappers/declarations.js";
 import { manageMcpConfig, parseJsonc, resolveBinaryCommand } from "./mcp.js";
+import { getAgentMcpConfig } from "./engine.js";
 import { adapters } from "./adapters/mcp.js";
-import { runCodexMcp } from "./mappers/declarations.js";
+import { runCodexMcp, removeCodexRegistration } from "./mappers/declarations.js";
 import { codexMcpArgs } from "./codex-cli.js";
 import { resolve } from "node:path";
 
@@ -20,10 +21,20 @@ export interface GatewayStatusItem {
   global: boolean;
 }
 
-export async function installGateway(options?: { dryRun?: boolean }): Promise<{ installed: string[]; errors: string[] }> {
+export interface GatewayInstallOptions {
+  dryRun?: boolean;
+  projectDir?: string;
+}
+
+export async function installGateway(options?: GatewayInstallOptions): Promise<{ installed: string[]; errors: string[] }> {
   const installed: string[] = [];
   const errors: string[] = [];
   const bin = resolveBinaryCommand();
+  const dir = resolve(options?.projectDir ?? process.cwd());
+  // The same shared definition link and diff use: this project's per-project
+  // entry, pinned to its directory. Gateway install and diff --fix therefore
+  // converge instead of ping-ponging the pin.
+  const expected = getAgentMcpConfig("gateway", dir);
 
   for (const descriptor of DESCRIPTORS) {
     if (
@@ -36,8 +47,17 @@ export async function installGateway(options?: { dryRun?: boolean }): Promise<{ 
     if (descriptor.key === "codex") {
       if (!options?.dryRun) {
         try {
-          const args = await codexMcpArgs(["mcp", "add", "obagents", "--", bin, "serve"]);
+          const args = await codexMcpArgs(["mcp", "add", expected.name!, "--", bin, ...expected.args]);
           await runCodexMcp(args);
+          // Best-effort: retire the pre-per-project bare entry, which would
+          // otherwise keep routing sessions to an unpinned gateway.
+          try {
+            await removeCodexRegistration("obagents", dir);
+          } catch (err) {
+            logger.warning(
+              `Legacy Codex MCP entry "obagents" could not be removed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
           installed.push("codex");
         } catch (err) {
           const msg = `Codex MCP add failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -60,14 +80,14 @@ export async function installGateway(options?: { dryRun?: boolean }): Promise<{ 
       try {
         await manageMcpConfig({
           agentName: "gateway",
-          projectDir: "",
+          projectDir: dir,
           configPath,
           format: mcpSpec.format,
           action: "link",
           dryRun: options?.dryRun,
           command: bin,
-          args: ["serve"],
-          serverName: "obagents",
+          args: expected.args,
+          serverName: expected.name,
         });
         installed.push(descriptor.key);
       } catch (err) {
@@ -81,9 +101,11 @@ export async function installGateway(options?: { dryRun?: boolean }): Promise<{ 
   return { installed, errors };
 }
 
-export async function uninstallGateway(options?: { dryRun?: boolean }): Promise<{ uninstalled: string[]; errors: string[] }> {
+export async function uninstallGateway(options?: GatewayInstallOptions): Promise<{ uninstalled: string[]; errors: string[] }> {
   const uninstalled: string[] = [];
   const errors: string[] = [];
+  const dir = resolve(options?.projectDir ?? process.cwd());
+  const expected = getAgentMcpConfig("gateway", dir);
 
   for (const descriptor of DESCRIPTORS) {
     if (
@@ -96,8 +118,14 @@ export async function uninstallGateway(options?: { dryRun?: boolean }): Promise<
     if (descriptor.key === "codex") {
       if (!options?.dryRun) {
         try {
-          const args = await codexMcpArgs(["mcp", "remove", "obagents"]);
-          await runCodexMcp(args);
+          await removeCodexRegistration(expected.name!, dir);
+          try {
+            await removeCodexRegistration("obagents", dir);
+          } catch (err) {
+            logger.warning(
+              `Legacy Codex MCP entry "obagents" could not be removed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
           uninstalled.push("codex");
         } catch (err) {
           const msg = `Codex MCP remove failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -120,12 +148,15 @@ export async function uninstallGateway(options?: { dryRun?: boolean }): Promise<
       try {
         await manageMcpConfig({
           agentName: "gateway",
-          projectDir: "",
+          projectDir: dir,
           configPath,
           format: mcpSpec.format,
           action: "unlink",
           dryRun: options?.dryRun,
-          serverName: "obagents",
+          serverName: expected.name,
+          // Explicit uninstall intent: also clear the legacy bare entry from
+          // pre-per-project versions, whatever it points at.
+          retireLegacyBare: "all",
         });
         uninstalled.push(descriptor.key);
       } catch (err) {
@@ -141,8 +172,12 @@ export async function uninstallGateway(options?: { dryRun?: boolean }): Promise<
 
 export async function getGatewayStatus(projectDir?: string): Promise<GatewayStatusItem[]> {
   const dir = resolve(projectDir ?? process.cwd());
-  const expectedBin = resolveBinaryCommand();
-  const expectedArgs = ["serve"];
+  // One shared definition with link and diff: gateway status checks this
+  // project's per-project entry, so the two commands always agree.
+  const expected = getAgentMcpConfig("gateway", dir);
+  const expectedBin = expected.command;
+  const expectedArgs = expected.args;
+  const expectedName = expected.name!;
   const items: GatewayStatusItem[] = [];
 
   for (const descriptor of DESCRIPTORS) {
@@ -155,7 +190,7 @@ export async function getGatewayStatus(projectDir?: string): Promise<GatewayStat
     if (key === "codex") {
       let isReg = false;
       try {
-        const args = await codexMcpArgs(["mcp", "get", "obagents"], dir);
+        const args = await codexMcpArgs(["mcp", "get", expectedName], dir);
         await runCodexMcp(args, dir);
         isReg = true;
       } catch {
@@ -185,7 +220,7 @@ export async function getGatewayStatus(projectDir?: string): Promise<GatewayStat
           const config = parseJsonc(raw);
           const adapter = adapters[mcpSpec.format];
           if (adapter) {
-            const res = adapter.checkRegistration(config, "obagents", expectedBin, expectedArgs);
+            const res = adapter.checkRegistration(config, expectedName, expectedBin, expectedArgs);
             if (res.status === "in-sync") {
               status = "registered";
             }

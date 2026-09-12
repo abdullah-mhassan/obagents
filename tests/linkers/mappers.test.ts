@@ -9,6 +9,7 @@ import {
   removeBlock,
 } from "../../src/linker/blocks.js";
 import type { LinkContext } from "../../src/linker/types.js";
+import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 
 const genericMapper = createMapper(DESCRIPTORS.find((d) => d.key === "generic")!);
 const cursorMapper = createMapper(DESCRIPTORS.find((d) => d.key === "cursor")!);
@@ -174,22 +175,32 @@ describe("createMarkdownMapper with frontmatter (cursor)", () => {
     expect(frontmatterCount).toBe(2);
   });
 
-  it("links the global MCP server config for cursor", async () => {
+  it("links the per-project MCP server config for cursor", async () => {
     const context = createFakeContext("agent", PROJECT, "brain");
     await cursorMapper.apply(context);
     const cursorMcpPath = pathResolver.getCursorMcpPath();
     expect(memFS.existsSync(cursorMcpPath)).toBe(true);
     const mcp = JSON.parse(await memFS.readFile(cursorMcpPath));
-    expect(mcp.mcpServers.obagents).toEqual({ command: "obagents", args: ["serve"] });
+    const serverName = getProjectMcpServerName(PROJECT);
+    expect(mcp.mcpServers[serverName]).toEqual({ command: "obagents", args: ["serve"] });
   });
 
-  it("preserves global MCP server config for cursor on agent clean", async () => {
+  it("retracts the project's own MCP entry for cursor on agent clean", async () => {
     const context = createFakeContext("agent", PROJECT, "brain");
     await cursorMapper.apply(context);
     await cursorMapper.remove(context, { agentName: "agent" });
     const cursorMcpPath = pathResolver.getCursorMcpPath();
     const mcp = JSON.parse(await memFS.readFile(cursorMcpPath));
-    expect(mcp.mcpServers.obagents).toBeDefined();
+    expect(mcp.mcpServers[getProjectMcpServerName(PROJECT)]).toBeUndefined();
+  });
+
+  it("keeps the project's MCP entry when another agent still uses the target", async () => {
+    const context = createFakeContext("agent", PROJECT, "brain");
+    await cursorMapper.apply(context);
+    await cursorMapper.remove(context, { agentName: "agent", otherAgentHasTarget: true });
+    const cursorMcpPath = pathResolver.getCursorMcpPath();
+    const mcp = JSON.parse(await memFS.readFile(cursorMcpPath));
+    expect(mcp.mcpServers[getProjectMcpServerName(PROJECT)]).toBeDefined();
   });
 });
 
@@ -209,10 +220,11 @@ describe("createMarkdownMcpMapper project-only target (kilo)", () => {
     await kiloMapper.apply(context);
     expect(memFS.existsSync(`${PROJECT}/kilo.json`)).toBe(true);
     const mcp = JSON.parse(await memFS.readFile(`${PROJECT}/kilo.json`));
-    expect(mcp.mcpServers.obagents).toEqual({ command: "obagents", args: ["serve"] });
+    const serverName = getProjectMcpServerName(PROJECT);
+    expect(mcp.mcpServers[serverName]).toEqual({ command: "obagents", args: ["serve"] });
 
     await kiloMapper.remove(context, { agentName: "agent", otherAgentHasTarget: false });
     const updatedMcp = JSON.parse(await memFS.readFile(`${PROJECT}/kilo.json`));
-    expect(updatedMcp.mcpServers.obagents).toBeUndefined();
+    expect(updatedMcp.mcpServers[serverName]).toBeUndefined();
   });
 });

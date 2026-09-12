@@ -2,6 +2,7 @@ import { dirname } from "node:path";
 import { logger } from "../utils/logger.js";
 import { fs } from "../utils/fs.js";
 import { adapters, isStaleObagentsKey, isLegacyMyagentKey } from "./adapters/mcp.js";
+import { getProjectMcpServerArgs, getProjectMcpServerName, isProjectMcpKey } from "./mcp-naming.js";
 
 export type McpFormat = "mcpServers" | "servers" | "array" | "opencode" | "commandcode";
 
@@ -15,6 +16,13 @@ export interface McpInjectionOptions {
   command?: string;
   args?: string[];
   serverName?: string;
+  /**
+   * How to treat a legacy bare `obagents` entry when writing a per-project
+   * key. `"managed"` retires it only when it looks like ours (our binary or
+   * `serve` args) and warns otherwise; `"all"` removes it unconditionally;
+   * `"none"` leaves it alone. Defaults to `"managed"` for per-project keys.
+   */
+  retireLegacyBare?: "managed" | "all" | "none";
 }
 
 import { parse as parseJsoncWithErrors, parseTree, modify, applyEdits, type ParseError, type Node } from "jsonc-parser";
@@ -96,8 +104,102 @@ function findArrayEntryIndex(arrayNode: Node, name: string): number {
   });
 }
 
+type BareRetireMode = "managed" | "all" | "none";
+
+function resolveBareRetireMode(
+  serverName: string,
+  explicit?: BareRetireMode,
+): BareRetireMode {
+  if (explicit) return explicit;
+  // Per-project keys supersede the legacy bare `obagents` entry (one global
+  // key that every link overwrote): retire ours, preserve anything foreign.
+  if (isProjectMcpKey(serverName)) return "managed";
+  return "none";
+}
+
+/**
+ * Whether a bare `obagents` entry looks like wiring we wrote: our binary,
+ * or a `serve` invocation. Foreign entries (a user's own server that happens
+ * to share the name) are never touched.
+ */
+function bareEntryLooksManaged(entry: unknown, ourCommand: string): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const record = entry as Record<string, unknown>;
+  const rawCommand = record.command;
+  const command = typeof rawCommand === "string"
+    ? rawCommand
+    : Array.isArray(rawCommand) && typeof rawCommand[0] === "string"
+      ? rawCommand[0]
+      : undefined;
+  const rawArgs = record.args;
+  const args = Array.isArray(rawArgs)
+    ? rawArgs
+    : Array.isArray(rawCommand)
+      ? rawCommand.slice(1)
+      : undefined;
+  if (command === ourCommand) return true;
+  return Array.isArray(args) && args[0] === "serve";
+}
+
+/**
+ * Retire the legacy bare `obagents` entry from raw JSONC text, preserving
+ * comments via jsonc-parser edits. Returns the (possibly unchanged) text.
+ */
+function retireBareFromJsoncText(
+  currentContent: string,
+  containerKey: string,
+  serverCommand: string,
+  mode: BareRetireMode,
+): string {
+  if (mode === "none") return currentContent;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseJsonc(currentContent);
+  } catch {
+    return currentContent;
+  }
+  const container = parsed[containerKey];
+  if (!container || typeof container !== "object" || Array.isArray(container)) return currentContent;
+  const entry = (container as Record<string, unknown>)["obagents"];
+  if (entry === undefined) return currentContent;
+  if (mode === "all" || bareEntryLooksManaged(entry, serverCommand)) {
+    const edits = modify(currentContent, [containerKey, "obagents"], undefined, {
+      formattingOptions: JSONC_FORMATTING,
+    });
+    return applyEdits(currentContent, edits);
+  }
+  logger.warning(`Legacy MCP entry "obagents" detected in MCP configuration. Preserving entry.`);
+  return currentContent;
+}
+
+function retireBareFromArrayText(
+  currentContent: string,
+  serverCommand: string,
+  mode: BareRetireMode,
+): string {
+  if (mode === "none") return currentContent;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseJsonc(currentContent);
+  } catch {
+    return currentContent;
+  }
+  const list = parsed.mcpServers;
+  if (!Array.isArray(list)) return currentContent;
+  const index = list.findIndex((s: any) => s?.name === "obagents");
+  if (index < 0) return currentContent;
+  if (mode === "all" || bareEntryLooksManaged(list[index], serverCommand)) {
+    const edits = modify(currentContent, ["mcpServers", index], undefined, {
+      formattingOptions: JSONC_FORMATTING,
+    });
+    return applyEdits(currentContent, edits);
+  }
+  logger.warning(`Legacy MCP entry "obagents" detected in MCP configuration. Preserving entry.`);
+  return currentContent;
+}
+
 export async function manageMcpConfig(options: McpInjectionOptions): Promise<void> {
-  const { agentName, projectDir, configPath, format, action, dryRun, command, args, serverName: nameOverride } = options;
+  const { agentName, projectDir, configPath, format, action, dryRun, command, args, serverName: nameOverride, retireLegacyBare: retireExplicit } = options;
 
   let config: Record<string, unknown> = {};
   let rawContent: string | null = null;
@@ -112,13 +214,18 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
     }
   }
 
-  const serverName = nameOverride || "obagents";
+  // The default entry is per-project (see getAgentMcpConfig in engine.ts):
+  // every project owns `obagents-<hash>` pinned to its own directory, so
+  // linking project B never overwrites project A's routing.
+  const serverName = nameOverride || (projectDir ? getProjectMcpServerName(projectDir) : "obagents");
   const serverCommand = command || resolveBinaryCommand();
   // When the caller provides explicit args, leave them untouched. Only when args
   // falls back to the default (not provided) and a projectDir is known do we pin
   // the MCP gateway to that project via --project, so it isn't resolved from the
   // gateway's launch CWD.
-  const serverArgs = args || (projectDir ? ["serve", "--project", projectDir] : ["serve"]);
+  const serverArgs = args || (projectDir ? getProjectMcpServerArgs(projectDir) : ["serve"]);
+
+  const retireMode = resolveBareRetireMode(serverName, retireExplicit);
 
   const adapter = adapters[format];
   if (!adapter) {
@@ -126,6 +233,11 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
     // markdown block was written — a false "linked" success. Fail instead.
     throw new Error(`No MCP config adapter found for format "${format}".`);
   }
+
+  // A legacy bare entry can only exist when a config file already exists,
+  // and then the raw-text paths below own the write — retirement happens
+  // there. Fresh files start from an empty object, so the adapter-path copy
+  // needs no retirement.
 
   let updatedConfig: Record<string, unknown>;
   if (action === "link") {
@@ -171,6 +283,9 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
       }
 
       const jsonPath = formatSpec.getPath(serverName);
+      // Retire the legacy bare entry (managed or all) before writing our own
+      // per-project key, on both link and unlink.
+      currentContent = retireBareFromJsoncText(currentContent, containerKey, serverCommand, retireMode);
       const newValue = action === "link" ? formatSpec.getValue(serverCommand, serverArgs) : undefined;
       const edits = modify(currentContent, jsonPath, newValue, { formattingOptions: JSONC_FORMATTING });
       const outputText = applyEdits(currentContent, edits);
@@ -207,7 +322,10 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
 
       const arrayNode = findArrayNode(currentContent, "mcpServers");
       if (arrayNode) {
-        const index = findArrayEntryIndex(arrayNode, serverName);
+        // Retire the legacy bare entry before writing our own per-project key.
+        currentContent = retireBareFromArrayText(currentContent, serverCommand, retireMode);
+        const refreshedNode = findArrayNode(currentContent, "mcpServers");
+        const index = refreshedNode ? findArrayEntryIndex(refreshedNode, serverName) : -1;
         if (index >= 0 || action === "link") {
           const jsonPath = index >= 0 ? ["mcpServers", index] : ["mcpServers", -1];
           const newValue =

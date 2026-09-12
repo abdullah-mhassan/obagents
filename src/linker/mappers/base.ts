@@ -181,8 +181,6 @@ function resolveMcpConfigPath(mcp: { configPath: string | ((projectDir: string) 
   return typeof mcp.configPath === "function" ? mcp.configPath(projectDir) : mcp.configPath;
 }
 
-import { isGlobalCapableTarget } from "../../utils/constants.js";
-
 export function createMarkdownMcpMapper(descriptor: MarkdownMcpDescriptor): TargetAdapter {
   const baseMapper = createMarkdownMapper({
     key: descriptor.key,
@@ -227,21 +225,26 @@ export function createMarkdownMcpMapper(descriptor: MarkdownMcpDescriptor): Targ
       const result = await baseMapper.remove(context, options);
 
       if (descriptor.mcp && context.agentName) {
-        const isGlobal = isGlobalCapableTarget(descriptor.key);
-        if (!isGlobal) {
-          const shouldRemoveMcp = options?.forceCleanMcp || !options?.otherAgentHasTarget;
-          if (shouldRemoveMcp) {
-            const configPath = resolveMcpConfigPath(descriptor.mcp, context.projectDir);
-            await manageMcpConfig({
-              agentName: context.agentName,
-              projectDir: context.projectDir,
-              configPath,
-              format: descriptor.mcp.format,
-              action: "unlink",
-              dryRun: options?.dryRun,
-              serverName: "obagents",
-            });
-          }
+        // Every project owns its own per-project entry, so unlink always
+        // retracts exactly what link wrote — including for global-config
+        // targets and legacy unlink-only targets. The entry is shared by all
+        // agents in the project, so it stays while a roster-mate still needs
+        // it (unless forced).
+        const shouldRemoveMcp = options?.forceCleanMcp || !options?.otherAgentHasTarget;
+        if (shouldRemoveMcp) {
+          const configPath = resolveMcpConfigPath(descriptor.mcp, context.projectDir);
+          const mcpConfig = await context.getAgentMcpConfig();
+          await manageMcpConfig({
+            agentName: context.agentName,
+            projectDir: context.projectDir,
+            configPath,
+            format: descriptor.mcp.format,
+            action: "unlink",
+            dryRun: options?.dryRun,
+            command: mcpConfig.command,
+            args: mcpConfig.args,
+            serverName: mcpConfig.name,
+          });
         }
       }
 

@@ -55,6 +55,18 @@ describe("codex-cli scope probing", () => {
     expect(args).toEqual(["mcp", "get", "obagents", "--scope", "user"]);
   });
 
+  it("inserts --scope after a per-project server name for add and remove", async () => {
+    __setCodexSpawn(makeSpawn("--scope <scope>  the scope to use"));
+
+    const name = "obagents-0123456789ab";
+    await expect(
+      codexMcpArgs(["mcp", "add", name, "--", "obagents", "serve", "--project", "/p"]),
+    ).resolves.toEqual(["mcp", "add", name, "--scope", "user", "--", "obagents", "serve", "--project", "/p"]);
+    await expect(
+      codexMcpArgs(["mcp", "remove", name]),
+    ).resolves.toEqual(["mcp", "remove", name, "--scope", "user"]);
+  });
+
   it("returns base args unchanged when codex help cannot be read", async () => {
     const spawner: CodexSpawn = () =>
       ({ code: Promise.reject(new Error("no codex")), stdout: null, stderr: null });

@@ -14,6 +14,7 @@ import { parse, stringify } from "yaml";
 
 import { createAgent } from "../../src/vault/agent.js";
 import { overrideVaultRoot, pathResolver } from "../../src/utils/paths.js";
+import { getAgentMcpConfig } from "../../src/linker/engine.js";
 
 vi.mock("node:child_process", () => ({
   spawn: vi.fn(),
@@ -117,13 +118,14 @@ describe("project drift diff", () => {
     pathResolver.setHomeDir("/virtual/home");
     await seedLinkedProject(["cursor"]);
     const mcpPath = pathResolver.getCursorMcpPath();
+    const serverName = getAgentMcpConfig("odba", PROJECT).name!;
 
     let res = await diffProject(PROJECT);
     expect(res.targets.find((t) => t.key === "cursor")?.status).toBe("in-sync");
 
     const raw = await fs.readFile(mcpPath, "utf8");
     const mcpConfig = JSON.parse(raw);
-    mcpConfig.mcpServers.obagents.args = ["wrong-arg"];
+    mcpConfig.mcpServers[serverName].args = ["wrong-arg"];
     await fs.writeFile(mcpPath, JSON.stringify(mcpConfig), "utf8");
 
     res = await diffProject(PROJECT);
@@ -139,13 +141,14 @@ describe("project drift diff", () => {
     expect(listUnlinkTargets()).toContain("kilo"); // kilo remains unlink-cleanup-only (legacy)
     await seedLinkedGraph("kilo");
     const mcpPath = join(PROJECT, "kilo.json");
+    const serverName = getAgentMcpConfig("odba", PROJECT).name!;
 
     let res = await diffProject(PROJECT);
     expect(res.targets.find((t) => t.key === "kilo")?.status).toBe("in-sync");
 
     const raw = await fs.readFile(mcpPath, "utf8");
     const mcpConfig = JSON.parse(raw);
-    mcpConfig.mcpServers.obagents.args = ["wrong-arg"];
+    mcpConfig.mcpServers[serverName].args = ["wrong-arg"];
     await fs.writeFile(mcpPath, JSON.stringify(mcpConfig), "utf8");
 
     res = await diffProject(PROJECT);
@@ -266,7 +269,7 @@ describe("aider drift (artifact-level)", () => {
     const res2 = await diffProject(PROJECT);
     const codexDrift = res2.targets.find((t) => t.key === "codex");
     expect(codexDrift?.status).toBe("drifted");
-    expect(codexDrift?.diff).toContain("Codex MCP server 'obagents' is not registered");
+    expect(codexDrift?.diff).toContain(`Codex MCP server '${getAgentMcpConfig("odba", PROJECT).name}' is not registered`);
   });
 
   it("handles absent global MCP config file cleanly without reporting false missing drift status when artifact is present", async () => {

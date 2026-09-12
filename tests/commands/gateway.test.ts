@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { useMemoryFileSystem, useNodeFileSystem, MemoryFileSystem, fs } from "../../src/utils/fs.js";
 import { pathResolver, overrideVaultRoot } from "../../src/utils/paths.js";
 import { installGateway, uninstallGateway, getGatewayStatus } from "../../src/linker/gateway.js";
+import { getAgentMcpConfig } from "../../src/linker/engine.js";
 import { vaultSyncEngine } from "../../src/vault/sync.js";
 import { createAgent } from "../../src/vault/agent.js";
 import { diffProject } from "../../src/linker/diff.js";
@@ -52,7 +53,9 @@ describe("obagents gateway commands & global registration", () => {
   it("installGateway ensures user-level MCP entries across global-capable tools", async () => {
     spawnMock.mockImplementation(() => spawnExited(0) as any);
 
-    const { installed, errors } = await installGateway();
+    const projectDir = "/virtual/project";
+    const expected = getAgentMcpConfig("gateway", projectDir);
+    const { installed, errors } = await installGateway({ projectDir });
     expect(errors).toHaveLength(0);
     expect(installed).toContain("cursor");
     expect(installed).toContain("copilot");
@@ -66,17 +69,18 @@ describe("obagents gateway commands & global registration", () => {
     expect(installed).not.toContain("roo");
     expect(installed).not.toContain("continue");
 
-    // Verify file contents for cursor, claude-code, etc.
+    // Each project owns its own per-project entry pinned to its directory.
     const cursorMcp = JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8"));
-    expect(cursorMcp.mcpServers.obagents).toEqual({ command: "obagents", args: ["serve"] });
+    expect(cursorMcp.mcpServers[expected.name!]).toEqual({ command: "obagents", args: expected.args });
+    expect(expected.args).toEqual(["serve", "--project", projectDir]);
 
     const claudeMcp = JSON.parse(await fs.readFile(pathResolver.getClaudeCodeMcpPath(), "utf8"));
-    expect(claudeMcp.mcpServers.obagents).toEqual({ command: "obagents", args: ["serve"] });
+    expect(claudeMcp.mcpServers[expected.name!]).toEqual({ command: "obagents", args: expected.args });
 
-    // Verify Codex spawn call
+    // Verify Codex spawn call carries the same per-project entry.
     expect(spawnMock).toHaveBeenCalledWith(
       "codex",
-      ["mcp", "add", "obagents", "--scope", "user", "--", "obagents", "serve"],
+      ["mcp", "add", expected.name!, "--scope", "user", "--", "obagents", ...expected.args],
       expect.anything(),
     );
   });
@@ -84,15 +88,24 @@ describe("obagents gateway commands & global registration", () => {
   it("uninstallGateway removes user-level MCP entries across global-capable tools", async () => {
     spawnMock.mockImplementation(() => spawnExited(0) as any);
 
-    await installGateway();
-    const { uninstalled, errors } = await uninstallGateway();
+    const projectDir = "/virtual/project";
+    const expected = getAgentMcpConfig("gateway", projectDir);
+    await installGateway({ projectDir });
+    const { uninstalled, errors } = await uninstallGateway({ projectDir });
     expect(errors).toHaveLength(0);
     expect(uninstalled).toContain("cursor");
     expect(uninstalled).toContain("codex");
 
     const cursorMcp = JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8"));
-    expect(cursorMcp.mcpServers.obagents).toBeUndefined();
+    expect(cursorMcp.mcpServers[expected.name!]).toBeUndefined();
 
+    // The per-project entry was removed; the legacy bare retirement runs
+    // best-effort afterwards.
+    expect(spawnMock).toHaveBeenCalledWith(
+      "codex",
+      ["mcp", "remove", expected.name!, "--scope", "user"],
+      expect.anything(),
+    );
     expect(spawnMock).toHaveBeenLastCalledWith(
       "codex",
       ["mcp", "remove", "obagents", "--scope", "user"],
@@ -103,7 +116,7 @@ describe("obagents gateway commands & global registration", () => {
   it("getGatewayStatus lists each supported tool with registered/missing state", async () => {
     spawnMock.mockImplementation(() => spawnExited(0) as any);
 
-    await installGateway();
+    await installGateway({ projectDir: "/virtual/project" });
     const status = await getGatewayStatus("/virtual/project");
 
     expect(status).toHaveLength(8);
@@ -119,32 +132,34 @@ describe("obagents gateway commands & global registration", () => {
     expect(status.find((s) => s.key === "kilo")).toBeUndefined();
   });
 
-  it("linkAgent auto-ensures user-level MCP registration for global tools and project config for project-scoped core targets", async () => {
+  it("linkAgent writes the per-project MCP entry for global tools and removes it on unlink", async () => {
     spawnMock.mockImplementation(() => spawnExited(0) as any);
     await createAgent("dev");
 
     const projectDir = "/virtual/project";
+    const expected = getAgentMcpConfig("dev", projectDir);
     await vaultSyncEngine.linkAgent("dev", {
       targets: ["cursor", "generic"],
       projectDir,
     });
 
-    // Global tool (cursor) wrote to home dir
+    // Global tool (cursor) wrote this project's entry to the home dir.
     const cursorMcp = JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8"));
-    expect(cursorMcp.mcpServers.obagents).toBeDefined();
+    expect(cursorMcp.mcpServers[expected.name!]).toBeDefined();
 
     // Project-scoped core target (generic) wrote to project dir (AGENT.md)
     const agentMd = await fs.readFile(`${projectDir}/AGENT.md`, "utf8");
     expect(agentMd).toContain("obagents:start");
 
-    // Unlinking dev removes the generic AGENT.md (last agent), but retains cursor global MCP
+    // Unlinking dev removes the generic AGENT.md (last agent) and retracts
+    // the project's own cursor MCP entry.
     await vaultSyncEngine.unlinkAgent("dev", {
       targets: ["cursor", "generic"],
       projectDir,
     });
 
     const cursorMcpAfter = JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8"));
-    expect(cursorMcpAfter.mcpServers.obagents).toBeDefined();
+    expect(cursorMcpAfter.mcpServers[expected.name!]).toBeUndefined();
 
     await expect(fs.readFile(`${projectDir}/AGENT.md`, "utf8")).rejects.toThrow();
   });
@@ -182,9 +197,10 @@ describe("obagents gateway commands & global registration", () => {
     await program.parseAsync(["node", "obagents", "gateway", "status"]);
     await program.parseAsync(["node", "obagents", "gateway", "uninstall"]);
 
+    const expected = getAgentMcpConfig("gateway", process.cwd());
     expect(spawnMock).toHaveBeenCalledWith(
       "codex",
-      ["mcp", "add", "obagents", "--scope", "user", "--", expect.any(String), "serve"],
+      ["mcp", "add", expected.name!, "--scope", "user", "--", expect.any(String), ...expected.args],
       expect.anything(),
     );
   });

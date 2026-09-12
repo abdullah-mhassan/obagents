@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createMapper } from "../../src/linker/mappers/base.js";
 import { DESCRIPTORS } from "../../src/linker/mappers/declarations.js";
 import { resolveBinaryCommand } from "../../src/linker/mcp.js";
+import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 import { projectVault, normalizeProjectPath } from "../../src/vault/project.js";
 import { useMemoryFileSystem, useNodeFileSystem, MemoryFileSystem } from "../../src/utils/fs.js";
 import { logger } from "../../src/utils/logger.js";
@@ -65,13 +66,14 @@ describe("codex mapper external invocation", () => {
     vi.restoreAllMocks();
   });
 
-  it("spawns codex mcp add with obagents user-scope registration", async () => {
+  it("spawns codex mcp add with the per-project user-scope registration", async () => {
     const agentName = "dev-agent";
     const context = createFakeContext(agentName, PROJECT);
     spawnMock.mockImplementation(() => spawnExited(0) as any);
 
     await codexMapper.apply(context);
 
+    const serverName = getProjectMcpServerName(PROJECT);
     // The scope-probe (`codex mcp add --help`) spawns first; the registration
     // spawn follows. Only the second call carries the user-scope registration.
     expect(spawnMock).toHaveBeenCalledTimes(2);
@@ -83,18 +85,20 @@ describe("codex mapper external invocation", () => {
       [
         "mcp",
         "add",
-        "obagents",
+        serverName,
         "--scope",
         "user",
         "--",
         resolveBinaryCommand(),
         "serve",
+        "--project",
+        PROJECT,
       ],
       expect.objectContaining({ cwd: PROJECT }),
     );
   });
 
-  it("does not spawn codex mcp remove when unlinking an agent from project", async () => {
+  it("spawns codex mcp remove with the per-project server when unlinking the last agent", async () => {
     const agentName = "dev-agent";
     const context = createFakeContext(agentName, PROJECT);
     spawnMock.mockImplementation(() => spawnExited(0) as any);
@@ -103,7 +107,38 @@ describe("codex mapper external invocation", () => {
     spawnMock.mockClear();
     await codexMapper.remove(context, { agentName });
 
+    const serverName = getProjectMcpServerName(PROJECT);
+    expect(spawnMock).toHaveBeenCalledWith(
+      "codex",
+      ["mcp", "remove", serverName, "--scope", "user"],
+      expect.objectContaining({ cwd: PROJECT }),
+    );
+    // Best-effort retirement of the pre-per-project bare entry runs too.
+    expect(spawnMock).toHaveBeenCalledWith(
+      "codex",
+      ["mcp", "remove", "obagents", "--scope", "user"],
+      expect.objectContaining({ cwd: PROJECT }),
+    );
+  });
+
+  it("keeps the shared per-project codex entry while another agent still uses the target", async () => {
+    const context = createFakeContext("dev-agent", PROJECT);
+    spawnMock.mockImplementation(() => spawnExited(0) as any);
+
+    await codexMapper.remove(context, { agentName: "dev-agent", otherAgentHasTarget: true });
+
     expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("treats an already-absent codex entry as a successful unlink", async () => {
+    const context = createFakeContext("dev-agent", PROJECT);
+    // Every codex invocation fails (no binary / no entry): remove probes with
+    // `mcp get`, which also fails, so unlink resolves without throwing.
+    spawnMock.mockImplementation(() => spawnExited(1) as any);
+
+    await expect(
+      codexMapper.remove(context, { agentName: "dev-agent" }),
+    ).resolves.toEqual({ cleaned: expect.any(Boolean) });
   });
 
   it("executes no external command under dry-run", async () => {

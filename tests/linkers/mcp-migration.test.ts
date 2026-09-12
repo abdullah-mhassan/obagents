@@ -6,6 +6,7 @@ import { createAgent } from "../../src/vault/agent.js";
 import { overrideVaultRoot, pathResolver } from "../../src/utils/paths.js";
 import { vaultSyncEngine } from "../../src/vault/sync.js";
 import { installGateway } from "../../src/linker/gateway.js";
+import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 import { logger } from "../../src/utils/logger.js";
 
 describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
@@ -61,7 +62,7 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     expect(updatedRaw).toContain("// Main Cursor MCP config");
     expect(updatedRaw).toContain('"myagent-legacy"');
     expect(updatedRaw).toContain('"custom-tool"');
-    expect(updatedRaw).toContain('"obagents"');
+    expect(updatedRaw).toContain(`"${getProjectMcpServerName(PROJECT)}"`);
     expect(updatedRaw).not.toContain('"obagents-swe-123456"');
 
     expect(warningSpy).toHaveBeenCalledWith(
@@ -107,7 +108,7 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     expect(parsed.servers["obagents-swe-123456"]).toBeUndefined();
     expect(parsed.servers["myagent-legacy"]).toEqual({ type: "stdio", command: "myagent", args: [] });
     expect(parsed.servers["custom-mcp"]).toEqual({ type: "stdio", command: "custom", args: [] });
-    expect(parsed.servers["obagents"]).toBeDefined();
+    expect(parsed.servers[getProjectMcpServerName(PROJECT)]).toBeDefined();
 
     expect(warningSpy).toHaveBeenCalledWith(
       expect.stringMatching(/Legacy MCP entry "myagent-legacy" detected/),
@@ -139,7 +140,7 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     expect(parsed.mcp["obagents-swe-123456"]).toBeUndefined();
     expect(parsed.mcp["myagent-legacy"]).toEqual({ type: "local", command: ["myagent"], cwd: "." });
     expect(parsed.mcp["custom-mcp"]).toEqual({ type: "local", command: ["custom"], cwd: "." });
-    expect(parsed.mcp["obagents"]).toBeDefined();
+    expect(parsed.mcp[getProjectMcpServerName(PROJECT)]).toBeDefined();
 
     expect(warningSpy).toHaveBeenCalledWith(
       expect.stringMatching(/Legacy MCP entry "myagent-legacy" detected/),
@@ -182,7 +183,7 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
       command: "custom",
       args: [],
     });
-    expect(parsed.mcpServers.find((s: any) => s.name === "obagents")).toBeDefined();
+    expect(parsed.mcpServers.find((s: any) => s.name === getProjectMcpServerName(PROJECT))).toBeDefined();
 
     expect(warningSpy).toHaveBeenCalledWith(
       expect.stringMatching(/Legacy MCP entry "myagent-legacy" detected/),
@@ -206,12 +207,12 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     // 1. Link agent
     await vaultSyncEngine.linkAgent("swe", { targets: ["cursor"], projectDir: PROJECT });
 
-    // Verify stale entry removed, obagents gateway added, myagent-old preserved
+    // Verify stale entry removed, per-project gateway entry added, myagent-old preserved
     let raw = await fs.readFile(mcpPath, "utf8");
     let parsed = parseJsonc(raw) as any;
     expect(parsed.mcpServers["obagents-swe-stale"]).toBeUndefined();
     expect(parsed.mcpServers["myagent-old"]).toBeDefined();
-    expect(parsed.mcpServers["obagents"]).toBeDefined();
+    expect(parsed.mcpServers[getProjectMcpServerName(PROJECT)]).toBeDefined();
 
     // 2. diff reports in-sync
     const diffRes = await diffProject(PROJECT);
@@ -237,10 +238,42 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     parsed.mcpServers["obagents-stale-gw"] = { command: "obagents", args: ["serve"] };
     await fs.writeFile(mcpPath, JSON.stringify(parsed), "utf8");
 
-    await installGateway();
+    await installGateway({ projectDir: PROJECT });
     raw = await fs.readFile(mcpPath, "utf8");
     parsed = parseJsonc(raw) as any;
     expect(parsed.mcpServers["obagents-stale-gw"]).toBeUndefined();
-    expect(parsed.mcpServers["obagents"]).toBeDefined();
+    expect(parsed.mcpServers[getProjectMcpServerName(PROJECT)]).toBeDefined();
+  });
+
+  it("preserves a foreign bare obagents entry with a warning instead of retiring it", async () => {
+    const configPath = "/virtual/project/.cursor/mcp.json";
+    await fs.mkdir("/virtual/project/.cursor", { recursive: true });
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        mcpServers: {
+          obagents: { command: "user-custom-wrapper", args: ["start"] },
+        },
+      }),
+      "utf8",
+    );
+
+    const warningSpy = vi.spyOn(logger, "warning");
+
+    await manageMcpConfig({
+      agentName: "swe",
+      projectDir: PROJECT,
+      configPath,
+      format: "mcpServers",
+      action: "link",
+    });
+
+    const parsed = parseJsonc(await fs.readFile(configPath, "utf8")) as any;
+    // Foreign entry preserved; our per-project entry added alongside.
+    expect(parsed.mcpServers["obagents"]).toEqual({ command: "user-custom-wrapper", args: ["start"] });
+    expect(parsed.mcpServers[getProjectMcpServerName(PROJECT)]).toBeDefined();
+    expect(warningSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/Legacy MCP entry "obagents" detected/),
+    );
   });
 });

@@ -7,7 +7,10 @@ import type { SupportedTarget } from "../utils/constants.js";
 import { fs } from "../utils/fs.js";
 
 import { resolveBinaryCommand } from "./mcp.js";
+import { getProjectMcpServerName, getProjectMcpServerArgs } from "./mcp-naming.js";
 import { extractBlockContent } from "./blocks.js";
+
+export { getProjectMcpServerName };
 
 export type DriftStatus = "in-sync" | "drifted" | "missing";
 
@@ -60,14 +63,24 @@ function longestCommonSubsequence(a: string[], b: string[]): Array<[number, numb
   return pairs;
 }
 
+/**
+ * The single shared definition of the MCP entry a project owns in every
+ * target config. Each project gets its own key (`obagents-<projectHash>`)
+ * pinned via `serve --project <dir>`, so two projects linked to the same
+ * global target coexist instead of overwriting each other's pin. Link,
+ * unlink, diff, and gateway status all derive name and args from here —
+ * no surface may hard-code either.
+ */
 export function getAgentMcpConfig(_agentName?: string, projectDir?: string): McpServerConfig {
+  const command = resolveBinaryCommand();
+  if (!projectDir) {
+    return { name: "obagents", command, args: ["serve"] };
+  }
+  const resolvedDir = resolve(projectDir);
   return {
-    name: "obagents",
-    command: resolveBinaryCommand(),
-    // Pin the gateway to this project so project-only targets resolve from the
-    // right directory regardless of the editor's launch CWD. Global gateway
-    // installs (gateway install) override args to ["serve"] deliberately.
-    args: projectDir ? ["serve", "--project", projectDir] : ["serve"],
+    name: getProjectMcpServerName(resolvedDir),
+    command,
+    args: getProjectMcpServerArgs(resolvedDir),
   };
 }
 

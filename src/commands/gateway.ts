@@ -11,9 +11,10 @@ export function createGatewayCommand(): Command {
     .command("install")
     .description("Ensure user-level MCP entries across all global-capable tools.")
     .option("--dry-run", "Show what would be installed without making changes.", false)
+    .option("-p, --project <path>", "Project directory to register (defaults to the current directory). Each project owns its own per-project entry.")
     .action(
-      runCommand(async (options: { dryRun?: boolean }) => {
-        const { installed, errors } = await installGateway({ dryRun: options.dryRun });
+      runCommand(async (options: { dryRun?: boolean; project?: string }) => {
+        const { installed, errors } = await installGateway({ dryRun: options.dryRun, projectDir: options.project });
         for (const target of installed) {
           if (options.dryRun) {
             logger.info(`[dry-run] gateway install: would register obagents in ${target}`);
@@ -52,9 +53,10 @@ export function createGatewayCommand(): Command {
     .command("uninstall")
     .description("Remove user-level MCP entries across all global-capable tools.")
     .option("--dry-run", "Show what would be uninstalled without making changes.", false)
+    .option("-p, --project <path>", "Project directory to unregister (defaults to the current directory).")
     .action(
-      runCommand(async (options: { dryRun?: boolean }) => {
-        const { uninstalled, errors } = await uninstallGateway({ dryRun: options.dryRun });
+      runCommand(async (options: { dryRun?: boolean; project?: string }) => {
+        const { uninstalled, errors } = await uninstallGateway({ dryRun: options.dryRun, projectDir: options.project });
         for (const target of uninstalled) {
           if (options.dryRun) {
             logger.info(`[dry-run] gateway uninstall: would remove obagents from ${target}`);

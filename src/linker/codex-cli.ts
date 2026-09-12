@@ -108,8 +108,8 @@ export async function detectScopeSupport(cwdOverride?: string): Promise<boolean>
 
 /**
  * Return `args` unchanged, unless the installed CLI advertises `--scope`, in
- * which case insert `["--scope", "user"]` immediately after the `"obagents"`
- * server-name token.
+ * which case insert `["--scope", "user"]` immediately after the server-name
+ * token (the token following `mcp add|remove|get`).
  */
 export async function codexMcpArgs(
   args: string[],
@@ -118,7 +118,16 @@ export async function codexMcpArgs(
   if (!(await detectScopeSupport(cwdOverride))) {
     return [...args];
   }
-  const idx = args.indexOf("obagents");
+  let idx = -1;
+  if (args[0] === "mcp" && (args[1] === "add" || args[1] === "remove" || args[1] === "get")) {
+    if (args.length > 2 && args[2] !== undefined && !args[2].startsWith("-")) {
+      idx = 2;
+    }
+  }
+  if (idx < 0) {
+    // Back-compat: historic callers always used the literal "obagents" name.
+    idx = args.indexOf("obagents");
+  }
   if (idx < 0) return [...args];
   return [
     ...args.slice(0, idx + 1),

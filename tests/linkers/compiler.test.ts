@@ -11,6 +11,7 @@ import { addEpisode } from "../../src/memory/fts.js";
 import { overrideVaultRoot, pathResolver } from "../../src/utils/paths.js";
 import { buildBlock, hasBlock, injectBlock, removeBlock, buildStartMarker, buildEndMarker, extractBlockContent } from "../../src/linker/blocks.js";
 import { targetAdapterEngine } from "../../src/linker/engine.js";
+import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 import { createMapper } from "../../src/linker/mappers/base.js";
 import { DESCRIPTORS } from "../../src/linker/mappers/declarations.js";
 import { SUPPORTED_TARGETS } from "../../src/utils/constants.js";
@@ -380,6 +381,9 @@ describe("command-code mapper", () => {
   beforeEach(async () => {
     await fresh("command-code-proj");
     await createAgent("agent");
+    // The user-scope config is shared across tests in this file (one isolated
+    // temp home): reset it so per-project entries from other tests don't leak.
+    await rm(pathResolver.getCommandCodeMcpPath(), { force: true });
   });
   afterEach(async () => {
     overrideVaultRoot(null);
@@ -399,7 +403,7 @@ describe("command-code mapper", () => {
     // The MCP entry lands in the isolated virtual home, not the project.
     const mcpPath = pathResolver.getCommandCodeMcpPath();
     const mcp = JSON.parse(await readFile(mcpPath, "utf8"));
-    expect(mcp.mcpServers.obagents).toEqual({
+    expect(mcp.mcpServers[getProjectMcpServerName(projectDir)]).toEqual({
       transport: "stdio",
       command: "obagents",
       args: ["serve"],
@@ -421,7 +425,7 @@ describe("command-code mapper", () => {
     expect(Object.keys(mcp.mcpServers)).toHaveLength(1);
   });
 
-  it("clean removes the agent's block while preserving user content and the global gateway entry", async () => {
+  it("clean removes the agent's block and retracts the project's own MCP entry", async () => {
     const filePath = join(projectDir, "AGENTS.md");
     await writeFile(filePath, "user rules\n", "utf8");
     const adapter = getMapper("command-code")!;
@@ -432,11 +436,10 @@ describe("command-code mapper", () => {
     expect(remaining).toContain("user rules");
     expect(remaining).not.toContain("managed");
 
-    // command-code is a global-capable target: the user-scope gateway entry is
-    // intentionally preserved on agent unlink (gateway uninstall removes it).
+    // Unlink retracts exactly what link wrote: the per-project entry is gone.
     const mcpPath = pathResolver.getCommandCodeMcpPath();
     const mcp = JSON.parse(await readFile(mcpPath, "utf8"));
-    expect(mcp.mcpServers.obagents).toBeDefined();
+    expect(mcp.mcpServers[getProjectMcpServerName(projectDir)]).toBeUndefined();
   });
 });
 

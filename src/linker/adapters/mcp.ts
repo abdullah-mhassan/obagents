@@ -1,7 +1,14 @@
 import { logger } from "../../utils/logger.js";
+import { isProjectMcpKey } from "../mcp-naming.js";
+
+export { isProjectMcpKey };
 
 export function isStaleObagentsKey(key: string): boolean {
-  return key.startsWith("obagents-");
+  // Per-agent entries from earlier versions (`obagents-<agent>-<hash>`) are
+  // migration residue. Valid per-project entries (`obagents-<hash>`) belong
+  // to a linked project — possibly a *different* project sharing this global
+  // config — and must never be swept.
+  return key.startsWith("obagents-") && !isProjectMcpKey(key);
 }
 
 export function isLegacyMyagentKey(key: string): boolean {

@@ -6,6 +6,7 @@ import { createAgent } from "../../src/vault/agent.js";
 import { getAgentMeta } from "../../src/vault/metadata.js";
 import { vaultSyncEngine } from "../../src/vault/sync.js";
 import { overrideVaultRoot, pathResolver } from "../../src/utils/paths.js";
+import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 
 const linkAgent = vaultSyncEngine.linkAgent.bind(vaultSyncEngine);
 const unlinkAgent = vaultSyncEngine.unlinkAgent.bind(vaultSyncEngine);
@@ -128,23 +129,30 @@ describe("linker orchestrator (integration)", () => {
     const copilotRules = await readFile(join(projectA, ".github/copilot-instructions.md"), "utf8");
     expect(copilotRules).toContain("obagents:start");
 
-    // …and registers an MCP server in the global .vscode/mcp.json without disturbing the user's own server.
+    // …and registers this project's own MCP entry in the global .vscode/mcp.json
+    // without disturbing the user's own server.
     const afterLink = JSON.parse(await readFile(vscodeMcp, "utf8"));
     expect(afterLink.servers["user-server"]).toBeDefined();
-    const obEntry = Object.values(afterLink.servers).find(
-      (s: any) => s?.command === "obagents" || s?.command === "ob",
-    );
-    expect(obEntry).toBeDefined();
+    const entryA = getProjectMcpServerName(projectA);
+    expect(afterLink.servers[entryA]).toBeDefined();
+    expect(afterLink.servers[entryA].args).toEqual(["serve", "--project", projectA]);
 
-    // Unlink removes only our project rules file; the global .vscode MCP server
-    // is the persistent gateway entry (like other global-capable tools), and the
-    // unrelated user server is never touched.
+    // A second project coexists: linking it adds its own entry, never
+    // overwriting the first project's pin.
+    await linkAgent("dev", { projectDir: projectB, targets: ["copilot"] });
+    const afterSecondLink = JSON.parse(await readFile(vscodeMcp, "utf8"));
+    const entryB = getProjectMcpServerName(projectB);
+    expect(afterSecondLink.servers[entryA]).toBeDefined();
+    expect(afterSecondLink.servers[entryA].args).toEqual(["serve", "--project", projectA]);
+    expect(afterSecondLink.servers[entryB]).toBeDefined();
+    expect(afterSecondLink.servers[entryB].args).toEqual(["serve", "--project", projectB]);
+
+    // Unlink removes only this project's MCP entry and its rules file; the
+    // sibling project's entry and the unrelated user server are never touched.
     await unlinkAgent("dev", { projectDir: projectA, targets: ["copilot"] });
     const afterUnlink = JSON.parse(await readFile(vscodeMcp, "utf8"));
-    const globalOb = Object.values(afterUnlink.servers).find(
-      (s: any) => s?.command === "obagents" || s?.command === "ob",
-    );
-    expect(globalOb).toBeDefined();
+    expect(afterUnlink.servers[entryA]).toBeUndefined();
+    expect(afterUnlink.servers[entryB]).toBeDefined();
     expect(afterUnlink.servers["user-server"]).toBeDefined();
     expect(await exists(join(projectA, ".github/copilot-instructions.md"))).toBe(false);
   });
