@@ -53,6 +53,11 @@ export async function rebuildJsonlFromDb(
  * rebuild only restores what the mirror holds — when the existing DB contains
  * newer episodes than the JSONL (i.e. the mirror lagged or dropped appends),
  * warn loudly instead of silently discarding data.
+ *
+ * Recovery guarantee (honest form): this restores the Episodes the mirror
+ * holds, with their archival links intact. It cannot recover pruned history —
+ * pruning rewrites the mirror from the DB, so pruned Episodes are gone from
+ * both stores. Use it for crash/corruption recovery, not as an archive.
  */
 export function rebuildDbFromJsonl(
   agentName: string,
@@ -107,9 +112,13 @@ export function rebuildDbFromJsonl(
     const rebuildTx = db.transaction((list: Episode[]) => {
       db.prepare("DELETE FROM episodes").run();
 
+      // Pass one: insert every Episode with its self-referential links NULL.
+      // `archived_by` points forward at a higher consolidation id, so a
+      // single id-ordered pass trips the FK and rolls the whole rebuild back
+      // to zero rows.
       const insertStmt = db.prepare(
         `INSERT INTO episodes (id, agent_name, source, content, tags, supersedes, archived_by, user_id, run_id, metadata, mirrored_in_prose, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
       );
 
       for (const ep of list) {
@@ -119,14 +128,27 @@ export function rebuildDbFromJsonl(
           ep.source,
           ep.content,
           ep.tags ?? null,
-          ep.supersedes ?? null,
-          ep.archived_by ?? null,
           (ep as Partial<Episode>).user_id ?? null,
           (ep as Partial<Episode>).run_id ?? null,
           (ep as Partial<Episode>).metadata ?? null,
           (ep as Partial<Episode>).mirrored_in_prose ?? null,
           ep.created_at,
         );
+      }
+
+      // Pass two: re-apply the links now that every target Episode exists. A
+      // link whose target is absent from the mirror (pruned-then-mirrored
+      // skew, hand edits) lands as NULL instead of failing the whole
+      // recovery: the surviving Episode is kept as Active Knowledge rather
+      // than lost to one dangling reference.
+      const present = new Set(list.map((ep) => ep.id));
+      const linkStmt = db.prepare("UPDATE episodes SET supersedes = ?, archived_by = ? WHERE id = ?");
+      for (const ep of list) {
+        const supersedes = ep.supersedes != null && present.has(ep.supersedes) ? ep.supersedes : null;
+        const archivedBy = ep.archived_by != null && present.has(ep.archived_by) ? ep.archived_by : null;
+        if (supersedes !== null || archivedBy !== null) {
+          linkStmt.run(supersedes, archivedBy, ep.id);
+        }
       }
     });
 

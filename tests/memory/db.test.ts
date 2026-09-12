@@ -353,4 +353,65 @@ describe("v3 Project Tag canonicalization migration", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("backfills the FTS index for legacy databases so pre-migration rows stay searchable", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "obagents-fts-backfill-"));
+    const dbPath = join(tmpDir, "legacy.db");
+
+    const legacyDb = new Database(dbPath);
+    legacyDb.exec(
+      "CREATE TABLE episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_name TEXT NOT NULL, source TEXT NOT NULL, content TEXT NOT NULL, tags TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+    );
+    // Tags shaped to trigger the v3 canonicalization UPDATE (the trailing
+    // slash differs from the canonical scope form), with rare content tokens
+    // that never appear in the path-shaped tags.
+    legacyDb
+      .prepare("INSERT INTO episodes (agent_name, source, content, tags) VALUES (?, ?, ?, ?)")
+      .run("legacy-agent", "memory", "zephyrquill quillback content", `milestone,${tmpDir}/`);
+    legacyDb.close();
+
+    try {
+      const db = openDatabase({ agentName: "legacy-agent", path: dbPath });
+      try {
+        if (!hasFts5Support(db)) {
+          return;
+        }
+        // The pre-migration Episode is visible to full-text search...
+        const hits = db
+          .prepare("SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH 'zephyrquill'")
+          .all() as { rowid: number }[];
+        expect(hits).toHaveLength(1);
+
+        // ...and later writes keep the index healthy instead of throwing
+        // SQLITE_CORRUPT_VTAB.
+        db.prepare("UPDATE episodes SET content = ? WHERE id = ?").run("zephyrquill updated content", 1);
+        const rehits = db
+          .prepare("SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH 'zephyrquill'")
+          .all() as { rowid: number }[];
+        expect(rehits).toHaveLength(1);
+        const stale = db
+          .prepare("SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH 'quillback'")
+          .all() as { rowid: number }[];
+        expect(stale).toHaveLength(0);
+      } finally {
+        db.close();
+      }
+
+      // executeSchema runs on every open: a second open stays searchable too.
+      const again = openDatabase({ agentName: "legacy-agent", path: dbPath });
+      try {
+        if (!hasFts5Support(again)) {
+          return;
+        }
+        const hits = again
+          .prepare("SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH 'zephyrquill'")
+          .all() as { rowid: number }[];
+        expect(hits).toHaveLength(1);
+      } finally {
+        again.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

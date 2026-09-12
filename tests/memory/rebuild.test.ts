@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { overrideVaultRoot } from "../../src/utils/paths.js";
@@ -113,6 +113,83 @@ describe("Disaster Recovery (rebuild.ts)", () => {
       expect(rows[1]!.content).toBe("Beta summary");
     } finally {
       newDb.close();
+    }
+  });
+
+  it("round-trips archived rows whose archived_by references a higher consolidation id", async () => {
+    const dbPath = getDbPath(agentName);
+    const db = openDatabase({ agentName, path: dbPath });
+
+    let consolidationId: number;
+    try {
+      const ep1 = addEpisode(db, { agentName, source: "memory", content: "Archivable memory one" });
+      const ep2 = addEpisode(db, { agentName, source: "memory", content: "Archivable memory two" });
+      const consolidation = addEpisode(db, { agentName, source: "consolidation", content: "Summary of both" });
+      consolidationId = consolidation.id;
+      // The archival link points forward: archived Episodes carry the id of
+      // the later consolidation Episode that covers them.
+      db.prepare("UPDATE episodes SET archived_by = ? WHERE id IN (?, ?)").run(
+        consolidation.id,
+        ep1.id,
+        ep2.id,
+      );
+      await rebuildJsonlFromDb(agentName, { db });
+    } finally {
+      db.close();
+    }
+
+    const count = rebuildDbFromJsonl(agentName, { dbPath });
+    expect(count).toBe(3);
+
+    const reopened = openDatabase({ agentName, path: dbPath });
+    try {
+      const rows = reopened.prepare("SELECT * FROM episodes ORDER BY id ASC").all() as Episode[];
+      expect(rows).toHaveLength(3);
+      expect(rows[0]!.archived_by).toBe(consolidationId);
+      expect(rows[1]!.archived_by).toBe(consolidationId);
+      expect(rows[2]!.archived_by).toBeNull();
+
+      // The FTS mirror survived the rebuild too.
+      const hits = reopened
+        .prepare("SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH 'Archivable'")
+        .all() as { rowid: number }[];
+      expect(hits).toHaveLength(2);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("rebuilds when the mirror references Episodes the mirror no longer holds", async () => {
+    const dbPath = getDbPath(agentName);
+    const db = openDatabase({ agentName, path: dbPath });
+
+    try {
+      addEpisode(db, { agentName, source: "memory", content: "Lone survivor memory" });
+      await rebuildJsonlFromDb(agentName, { db });
+    } finally {
+      db.close();
+    }
+
+    // Hand-edit skew: the archival link targets an Episode absent from the
+    // mirror (pruned-then-mirrored skew or manual edits). Recovery must keep
+    // the surviving Episode instead of failing the whole rebuild on the FK.
+    const jsonlPath = getJsonlPath(agentName);
+    const current = readFileSync(jsonlPath, "utf8");
+    const row = JSON.parse(current.trim().split("\n")[0]!) as Episode;
+    row.archived_by = 9999;
+    writeFileSync(jsonlPath, JSON.stringify(row) + "\n", "utf8");
+
+    const count = rebuildDbFromJsonl(agentName, { dbPath });
+    expect(count).toBe(1);
+
+    const reopened = openDatabase({ agentName, path: dbPath });
+    try {
+      const rows = reopened.prepare("SELECT * FROM episodes ORDER BY id ASC").all() as Episode[];
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.content).toBe("Lone survivor memory");
+      expect(rows[0]!.archived_by).toBeNull();
+    } finally {
+      reopened.close();
     }
   });
 

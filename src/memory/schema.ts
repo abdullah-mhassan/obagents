@@ -168,6 +168,7 @@ const MIGRATIONS: Array<(db: DatabaseType) => void> = [
 
 export function executeSchema(db: DatabaseType): void {
   db.exec(SCHEMA_SQL);
+  backfillFtsFromContent(db);
   const current = db.pragma("user_version", { simple: true }) as number;
   for (let v = current; v < MIGRATIONS.length; v++) {
     const migrate = MIGRATIONS[v];
@@ -184,6 +185,37 @@ export function executeSchema(db: DatabaseType): void {
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_run_id ON episodes (run_id)");
   if (!hasFts5Support(db)) {
     throw new Error("SQLite install lacks FTS5 support required by the Deep Memory Engine.");
+  }
+}
+
+/**
+ * Backfill the external-content FTS index from the episodes table when it is
+ * empty or out of step, BEFORE any migration UPDATE runs. Legacy databases
+ * predate the FTS table, so schema creation leaves populated episodes beside
+ * an empty index; the v3 tag UPDATE then fires the external-content delete
+ * path against index rows that were never inserted, which hides legacy rows
+ * from MATCH and corrupts the vtab (SQLITE_CORRUPT_VTAB / malformed image) on
+ * the first write — on every open, since executeSchema runs each time.
+ * A no-op for fresh (empty) and already-indexed databases.
+ *
+ * Probe note: `COUNT(*)` on the FTS table itself is useless here — for
+ * external-content tables it counts the content table, not the index. The
+ * `_docsize` shadow table holds exactly one row per indexed document and
+ * tracks the triggers, so its count IS the indexed-document count. An
+ * unreadable shadow table (missing, previously corrupted) also triggers a
+ * rebuild, which reconstructs the index from the content table.
+ */
+function backfillFtsFromContent(db: DatabaseType): void {
+  const episodes = db.prepare("SELECT COUNT(*) AS c FROM episodes").get() as { c: number };
+  if (episodes.c === 0) return;
+  let indexed = -1;
+  try {
+    indexed = (db.prepare("SELECT COUNT(*) AS c FROM episodes_fts_docsize").get() as { c: number }).c;
+  } catch {
+    indexed = -1;
+  }
+  if (indexed !== episodes.c) {
+    db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
   }
 }
 

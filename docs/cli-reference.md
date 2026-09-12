@@ -92,6 +92,14 @@ Consolidate overflow working memory into long-term storage/summary.
 
 **Screening:** summaries pass the prompt-injection/secret screening applied to every other memory write, regardless of origin — `$EDITOR`, `--summary`, or the MCP `consolidate_agent` tool. A rejected summary leaves `MEMORY.md` untouched and writes no archive episode.
 
+### `obagents memory rebuild-jsonl <agent>`
+
+Rebuild the `episodes.jsonl` mirror from SQLite `state.db`.
+
+### `obagents memory rebuild-db <agent>`
+
+Rebuild SQLite `state.db` from the `episodes.jsonl` mirror. Restores only the mirrored Episodes, with archival links intact — it cannot recover pruned history (pruning rewrites the mirror from the DB, so pruned Episodes are gone from both stores). When the live DB holds Episodes newer than the mirror, the command warns that rebuilding would drop them; run `memory rebuild-jsonl` first if the DB is the source of truth.
+
 ## MCP Server & Gateway
 
 ### `obagents serve`

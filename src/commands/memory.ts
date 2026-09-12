@@ -67,7 +67,9 @@ export function createMemoryCommand(): Command {
   // Subcommand: rebuild-db
   memoryCommand
     .command("rebuild-db")
-    .description("Rebuild SQLite state.db from episodes.jsonl paper trail.")
+    .description(
+      "Rebuild SQLite state.db from the episodes.jsonl mirror. Restores only mirrored episodes; pruned history is not recoverable.",
+    )
     .argument("[agent]", "The name of the agent.")
     .action(
       runCommand(async (providedAgent: string | undefined) => {
