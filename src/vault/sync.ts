@@ -5,6 +5,8 @@ import { agentExists } from "./agent.js";
 import { vaultGraph, LinkGraph } from "./link-graph.js";
 import { projectVault } from "./project.js";
 import { SUPPORTED_TARGETS, CORE_TARGETS, type SupportedTarget, type CoreTarget } from "../utils/constants.js";
+import { fs } from "../utils/fs.js";
+import { logger } from "../utils/logger.js";
 
 export interface LinkOptions {
   targets?: string[];
@@ -129,6 +131,36 @@ export class VaultSyncEngine {
 
     const appliedTargets: string[] = [];
     const results: Array<{ target: string; key: string; result: AdapterResult }> = [];
+    // Snapshot the Target set that existed before this command: a later
+    // failure must roll back only Targets that are new in this run. Removing
+    // a pre-existing Target would delete wiring the graph still claims.
+    const preExistingTargets = new Set<string>(await this.getTargetsForAgent(name, projectDir));
+    // Capture pre-command bytes for the pre-existing Targets this run may
+    // rewrite, so rollback can restore them byte-identically. Re-applying
+    // would stamp a fresh `generated` marker and is never byte-identical.
+    const byteSnapshots = new Map<string, { path: string; exists: boolean; bytes?: string }>();
+    if (!options.dryRun) {
+      for (const key of targets) {
+        if (!preExistingTargets.has(key) || byteSnapshots.has(key)) {
+          continue;
+        }
+        const filePath = this.targetEngine.getAdapter(key)?.filePath?.(projectDir);
+        if (!filePath) {
+          continue;
+        }
+        if (!fs.existsSync(filePath)) {
+          byteSnapshots.set(key, { path: filePath, exists: false });
+          continue;
+        }
+        try {
+          byteSnapshots.set(key, { path: filePath, exists: true, bytes: await fs.readFile(filePath, "utf8") });
+        } catch {
+          // Unreadable pre-command file: no snapshot; rollback falls back to
+          // re-applying this Target instead of restoring bytes.
+          byteSnapshots.set(key, { path: filePath, exists: true });
+        }
+      }
+    }
     try {
       for (const key of targets) {
         const res = await this.targetEngine.applyTarget(name, projectDir, key, {
@@ -158,17 +190,82 @@ export class VaultSyncEngine {
         if (currentKey !== undefined && !toRollback.includes(currentKey)) {
           toRollback.push(currentKey);
         }
-        try {
-          await this.targetEngine.removeTargets(name, projectDir, toRollback, { dryRun: false });
-        } catch {
-          const originalError = err instanceof Error ? err : new Error(String(err));
-          throw new RollbackFailedError(originalError, toRollback, projectDir);
+        // Only Targets that are new in this run are removed. Pre-existing
+        // ones are restored to their pre-command bytes instead, so the graph
+        // (which still claims them) and the filesystem keep agreeing.
+        const removeSet = toRollback.filter((t) => !preExistingTargets.has(t));
+        const restoreSet = toRollback.filter((t) => preExistingTargets.has(t));
+        const originalError = err instanceof Error ? err : new Error(String(err));
+        const rollbackFailures: string[] = [];
+        if (removeSet.length > 0) {
+          try {
+            await this.targetEngine.removeTargets(name, projectDir, removeSet, { dryRun: false });
+          } catch {
+            rollbackFailures.push(...removeSet);
+          }
+        }
+        for (const key of restoreSet) {
+          try {
+            await this.restorePreExistingTarget(name, projectDir, key, byteSnapshots, rosterAgents, activeAgent);
+          } catch {
+            rollbackFailures.push(key);
+          }
+        }
+        if (rollbackFailures.length > 0) {
+          throw new RollbackFailedError(originalError, rollbackFailures, projectDir);
+        }
+        if (restoreSet.length > 0) {
+          // The command failed but pre-existing wiring survived: report that
+          // explicitly instead of surfacing only the primary error.
+          const removed = removeSet.length > 0 ? ` Removed new Targets [${removeSet.join(", ")}].` : "";
+          logger.warning(
+            `Link for agent "${name}" in ${projectDir} failed (${originalError.message}). ` +
+              `Pre-existing Targets [${restoreSet.join(", ")}] were restored to their previous content.${removed} ` +
+              `Run "obagents diff" to verify the current state before retrying.`,
+          );
         }
       }
       throw err;
     }
 
     return { agent: name, projectDir, results, warnings };
+  }
+
+  /**
+   * Restores one pre-existing Target to its pre-command state after a failed
+   * link: exact bytes when a snapshot exists (byte-identical, including the
+   * `generated` marker), restored absence when the file did not exist before
+   * the run, or a best-effort re-apply when the adapter exposes no file path.
+   */
+  private async restorePreExistingTarget(
+    name: string,
+    projectDir: string,
+    key: string,
+    byteSnapshots: Map<string, { path: string; exists: boolean; bytes?: string }>,
+    rosterAgents: string[],
+    activeAgent: string | undefined,
+  ): Promise<void> {
+    const snapshot = byteSnapshots.get(key);
+    if (snapshot && snapshot.exists && snapshot.bytes !== undefined) {
+      await fs.writeFile(snapshot.path, snapshot.bytes, "utf8");
+      return;
+    }
+    if (snapshot && !snapshot.exists) {
+      // The file was already absent before this run (pre-existing drift):
+      // restore that absence instead of leaving this run's partial write.
+      await fs.rm(snapshot.path, { force: true });
+      return;
+    }
+    // No byte snapshot (adapter exposes no file path, or the pre-command
+    // read failed): re-apply the Target's current expected content so no
+    // partial write survives. This heals the file but cannot promise
+    // byte-identity.
+    await this.targetEngine.applyTargets(name, projectDir, [key], {
+      rosterAgents,
+      activeAgent,
+      dryRun: false,
+      force: true,
+    });
   }
 
   async unlinkAgent(name: string, options: UnlinkOptions): Promise<UnlinkOutcome> {
