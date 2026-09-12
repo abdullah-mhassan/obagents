@@ -2,11 +2,23 @@ import type { DatabaseType } from "./db.js";
 import { openDatabase } from "./db.js";
 import { DEFAULT_TOOL_CALL_RETENTION_DAYS } from "../utils/constants.js";
 import { rebuildJsonlFromDb } from "./rebuild.js";
+import { projectMatchClause, toScope } from "./project-tag.js";
+import { scopeMatchClauses, type MemoryScope } from "./scope.js";
 
 export interface PruneOptions {
   db?: DatabaseType;
   days?: number;
   dryRun?: boolean;
+  /**
+   * Optional scope filter (Scope Containment). When provided, only rows in
+   * that scope are pruned: project coerces via toScope (omitted means the
+   * Global Scope, which also owns legacy untagged rows), omitted user means
+   * local owner, omitted run means durable. When omitted, prune is
+   * agent-wide — the explicit-maintenance shape used by `memory prune`.
+   * Consolidation always passes its own scope so one project's Consolidation
+   * never consumes another scope's rows.
+   */
+  scope?: MemoryScope;
 }
 
 export interface PruneResult {
@@ -25,6 +37,30 @@ export async function pruneStaleEpisodes(
   const ownsDb = !options.db;
   const db = options.db ?? openDatabase({ agentName });
 
+  // Scoped prune: reuse the tag layer's project matcher and the shared
+  // user/run matcher so prune filtering matches exactly what the archival
+  // marker covers. Absent scope means agent-wide (explicit maintenance).
+  // Bare columns serve the unaliased stale-tool-call query; `e.`-qualified
+  // columns serve the aliased superseded query. Params are identical.
+  let bareProjectClause = "";
+  let aliasedProjectClause = "";
+  let projectParams: string[] = [];
+  let bareScopeClause = "";
+  let aliasedScopeClause = "";
+  let scopeParams: string[] = [];
+  if (options.scope !== undefined) {
+    const barePm = projectMatchClause(toScope(options.scope.project));
+    bareProjectClause = barePm.clause;
+    const aliasedPm = projectMatchClause(toScope(options.scope.project), "e");
+    aliasedProjectClause = aliasedPm.clause;
+    projectParams = barePm.params;
+    const bareSm = scopeMatchClauses(options.scope);
+    bareScopeClause = bareSm.clause;
+    const aliasedSm = scopeMatchClauses(options.scope, "e");
+    aliasedScopeClause = aliasedSm.clause;
+    scopeParams = bareSm.params;
+  }
+
   try {
     // 1. Identify stale tool-call episodes older than retention period
     const staleToolCalls = db
@@ -32,9 +68,10 @@ export async function pruneStaleEpisodes(
         `SELECT id FROM episodes
          WHERE agent_name = ?
            AND source IN ('tool-call', 'action')
-           AND created_at < datetime('now', '-' || ? || ' days')`,
+           AND created_at < datetime('now', '-' || ? || ' days')
+           ${bareProjectClause} ${bareScopeClause}`,
       )
-      .all(agentName, days) as { id: number }[];
+      .all(agentName, days, ...projectParams, ...scopeParams) as { id: number }[];
 
     // 2. Identify memory rows archived by a consolidation episode. The
     // `archived_by` column is written by `consolidateMemory` itself, so only
@@ -45,9 +82,10 @@ export async function pruneStaleEpisodes(
         `SELECT e.id FROM episodes e
          WHERE e.agent_name = ?
            AND e.source NOT IN ('consolidation', 'skill')
-           AND e.archived_by IS NOT NULL`,
+           AND e.archived_by IS NOT NULL
+           ${aliasedProjectClause} ${aliasedScopeClause}`,
       )
-      .all(agentName) as { id: number }[];
+      .all(agentName, ...projectParams, ...scopeParams) as { id: number }[];
 
     const prunedToolCalls = staleToolCalls.length;
     const prunedSuperseded = supersededEpisodes.length;

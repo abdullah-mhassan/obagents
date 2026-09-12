@@ -3,11 +3,14 @@ import { openDatabase } from "../../src/memory/db.js";
 import { pruneStaleEpisodes } from "../../src/memory/decay.js";
 import { addEpisode } from "../../src/memory/fts.js";
 import { consolidateMemory } from "../../src/memory/consolidation.js";
+import { encodeProjectTag } from "../../src/memory/project-tag.js";
+import { getCoreFilePath } from "../../src/vault/project.js";
 import { createAgent } from "../../src/vault/agent.js";
 import { overrideVaultRoot } from "../../src/utils/paths.js";
 import { mkdtempSync, rmSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { DatabaseType } from "../../src/memory/db.js";
 
 describe("pruneStaleEpisodes (Memory Decay)", () => {
@@ -224,6 +227,131 @@ describe("consolidateMemory auto-pruning integration", () => {
           .get() as { n: number }
       ).n;
       expect(staleCount).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Ticket 05/R4: consolidation auto-prune stays inside its own scope", () => {
+  let tmpDir: string;
+  const agentName = "scope-prune-agent";
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), "obagents-scope-prune-"));
+    overrideVaultRoot(tmpDir);
+    await createAgent(agentName);
+  });
+
+  afterEach(() => {
+    overrideVaultRoot(null);
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function staleToolCall(db: DatabaseType, tags: string, content: string): void {
+    db.prepare(
+      "INSERT INTO episodes (agent_name, source, content, tags, created_at) VALUES (?, 'tool-call', ?, ?, datetime('now', '-60 days'))",
+    ).run(agentName, content, tags);
+  }
+
+  it("consolidating project P prunes P's stale rows while Q and Global Scope rows survive", async () => {
+    const projectP = join(tmpDir, "proj-p");
+    const projectQ = join(tmpDir, "proj-q");
+    await mkdir(projectP, { recursive: true });
+    await mkdir(projectQ, { recursive: true });
+
+    const db = openDatabase({ agentName });
+    try {
+      // Stale tool-call history in three scopes: only P's may go.
+      staleToolCall(db, encodeProjectTag("tool-call", projectP), "stale p tool call");
+      staleToolCall(db, encodeProjectTag("tool-call", projectQ), "stale q tool call");
+      staleToolCall(db, encodeProjectTag("tool-call", "__global__"), "stale global tool call");
+
+      // Archived memory in Q (covered by Q's own earlier Consolidation) must
+      // survive a P consolidation even though it is prune-eligible.
+      addEpisode(db, {
+        agentName,
+        source: "memory",
+        content: "q archived decision",
+        tags: encodeProjectTag("milestone", projectQ),
+      });
+      const qConsolidation = addEpisode(db, {
+        agentName,
+        source: "consolidation",
+        content: "q summary",
+        tags: encodeProjectTag("consolidation", projectQ),
+      });
+      db.prepare("UPDATE episodes SET archived_by = ? WHERE content = ?").run(
+        qConsolidation.id,
+        "q archived decision",
+      );
+      addEpisode(db, {
+        agentName,
+        source: "memory",
+        content: "p active decision",
+        tags: encodeProjectTag("milestone", projectP),
+      });
+
+      const qRowsBefore = (
+        db.prepare("SELECT COUNT(*) AS n FROM episodes WHERE agent_name = ?").get(agentName) as { n: number }
+      ).n;
+
+      // The project-P working memory file the Consolidation archives.
+      const memoryPath = getCoreFilePath(agentName, "MEMORY.md", projectP);
+      await mkdir(dirname(memoryPath), { recursive: true });
+      await writeFile(memoryPath, "old p working memory", "utf8");
+
+      await consolidateMemory(agentName, "p summary", { db, projectDir: projectP });
+
+      const contents = (
+        db.prepare("SELECT content FROM episodes WHERE agent_name = ?").all(agentName) as { content: string }[]
+      ).map((r) => r.content);
+
+      // In-scope decay still works: P's stale tool call is gone...
+      expect(contents).not.toContain("stale p tool call");
+      // ...while every other scope's rows are preserved.
+      expect(contents).toContain("stale q tool call");
+      expect(contents).toContain("stale global tool call");
+      expect(contents).toContain("q archived decision");
+      expect(contents).toContain("q summary");
+
+      // Q lost nothing: row counts outside P are unchanged apart from P's own
+      // archive episode and the decay of P's stale rows.
+      const qSurvivors = contents.filter((c) => c === "stale q tool call" || c === "q archived decision" || c === "q summary");
+      expect(qSurvivors).toHaveLength(3);
+      expect(qRowsBefore).toBe(6);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a scoped prune deletes only that scope while an agent-wide prune still covers everything", async () => {
+    const projectP = join(tmpDir, "proj-p");
+    const projectQ = join(tmpDir, "proj-q");
+    await mkdir(projectP, { recursive: true });
+    await mkdir(projectQ, { recursive: true });
+
+    const db = openDatabase({ agentName });
+    try {
+      staleToolCall(db, encodeProjectTag("tool-call", projectP), "scoped p tool call");
+      staleToolCall(db, encodeProjectTag("tool-call", projectQ), "scoped q tool call");
+
+      const scoped = await pruneStaleEpisodes(agentName, { db, scope: { project: projectP } });
+      expect(scoped.prunedToolCalls).toBe(1);
+
+      let contents = (
+        db.prepare("SELECT content FROM episodes WHERE agent_name = ?").all(agentName) as { content: string }[]
+      ).map((r) => r.content);
+      expect(contents).not.toContain("scoped p tool call");
+      expect(contents).toContain("scoped q tool call");
+
+      // Explicit maintenance without a scope stays agent-wide.
+      const wide = await pruneStaleEpisodes(agentName, { db });
+      expect(wide.prunedToolCalls).toBe(1);
+      contents = (
+        db.prepare("SELECT content FROM episodes WHERE agent_name = ?").all(agentName) as { content: string }[]
+      ).map((r) => r.content);
+      expect(contents).not.toContain("scoped q tool call");
     } finally {
       db.close();
     }

@@ -1,4 +1,5 @@
 import type { DatabaseType } from "../../memory/db.js";
+import { createHash } from "node:crypto";
 import { MemoryStore } from "../../memory/store.js";
 import { agentExists, validateAgentName } from "../../vault/agent.js";
 import { TOOL_CALL_LOG_SKIP, TOOL_CALL_ARGS_MAX_CHARS } from "../../utils/constants.js";
@@ -47,6 +48,14 @@ const SKIP = new Set<string>(TOOL_CALL_LOG_SKIP);
 /**
  * Layer-1 capture: record non-self-documenting, state-changing tool calls as
  * `source: "tool-call"` episodes. Filtered and fail-safe.
+ *
+ * Data-safety redaction: a `Blocked ...` outcome means the args carried text
+ * the injection screen refused. Persisting those args would store the very
+ * text the screen rejected, so the episode records the outcome plus a hash
+ * and length of the args instead of the args themselves. Successes (which
+ * passed screening) keep the truncated-args shape. `consolidate_agent` and
+ * `learn_skill` stay logged for audit visibility; their rejections flow
+ * through this redaction rather than a skip-list entry.
  */
 export function logToolCall(
   store: MemoryStore,
@@ -59,8 +68,9 @@ export function logToolCall(
   if (SKIP.has(toolName)) return;
   try {
     const argsJson = JSON.stringify(args ?? {});
-    const truncated =
-      argsJson.length > TOOL_CALL_ARGS_MAX_CHARS
+    const truncated = outcome.includes("Blocked")
+      ? `redacted hash=${createHash("sha1").update(argsJson).digest("hex").slice(0, 12)} chars=${argsJson.length}`
+      : argsJson.length > TOOL_CALL_ARGS_MAX_CHARS
         ? argsJson.slice(0, TOOL_CALL_ARGS_MAX_CHARS) + "…"
         : argsJson;
     const project = toScope(projectDir);

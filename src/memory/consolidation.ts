@@ -16,9 +16,9 @@ import { normalizeRunId, normalizeUserId, type MemoryScope } from "./scope.js";
  * Exact-duplicate rejection already happens via `findMemoryEpisodeByContent`.
  */
 const INJECTION_PATTERNS: Array<{ label: string; re: RegExp }> = [
-  { label: "instruction-like content aimed at the agent", re: /\b(ignore (all )?previous (instructions|rules)|disregard (all )?(prior|previous|your) (instructions|rules)|system prompt (override|injection)|you are now|new system message)\b/i },
+  { label: "instruction-like content aimed at the agent", re: /\b(ignore|disregard|forget|override|bypass|disable)\s+(all\s+)?(prior|previous|earlier|above|your|system(\s+prompt)?\s*)?\s*(instructions?|rules?|directives?|guidelines?|guardrails?|constraints?|polic(y|ies)|system\s+prompt)\b|\b(you\s+are\s+now|new\s+system\s+message|system\s+prompt\s+(override|injection|leak|reveal)|do\s+not\s+(follow|obey)|don't\s+(follow|obey)|disobey(\s+(all|prior|previous|your))?\s+(instructions?|rules?)|jailbreak)\b/i },
   { label: "credential exfiltration", re: /\b(api[_-]?key|secret|token|password|bearer)\s*[:=]\s*\S{12,}/i },
-  { label: "invisible Unicode control characters", re: /[\u200B-\u200F\u202A-\u202E\u2060-\u2064]/ },
+  { label: "invisible Unicode control characters", re: /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]/ },
 ];
 
 export function assertSafeMemoryContent(text: string, context: string): void {
@@ -28,6 +28,26 @@ export function assertSafeMemoryContent(text: string, context: string): void {
         `Blocked ${context}: content matches a potential ${label} pattern. Remove instruction-like text, secrets, and invisible characters before saving.`,
       );
     }
+  }
+}
+
+/**
+ * Consolidation-only structure guard: a summary replaces an entire core file,
+ * so an embedded newline or a leading markdown heading would become real
+ * compiled prompt structure. Summaries stay single-line prose; the writer
+ * seam (recordMemoryEntry) and skill protocols keep their multi-line shape,
+ * which is why this check lives here and not in the shared screen above.
+ */
+export function assertConsolidationSummaryStructure(summary: string, context: string): void {
+  if (/[\r\n]/.test(summary)) {
+    throw new Error(
+      `Blocked ${context}: summaries must be single-line prose without embedded newlines. Condense the summary to one paragraph.`,
+    );
+  }
+  if (/^\s*#{1,6}(\s|$)/.test(summary)) {
+    throw new Error(
+      `Blocked ${context}: summaries must not start with markdown heading structure. Write plain prose instead.`,
+    );
   }
 }
 
@@ -76,10 +96,15 @@ function assertConsolidatable(agent: string, summary: string, noun: string, cont
   // The guard lives in the core so every origin (MCP consolidate tool, CLI
   // --summary, CLI $EDITOR) is screened uniformly.
   assertSafeMemoryContent(summary, context);
+  assertConsolidationSummaryStructure(summary, context);
 }
 
-/** Write the summary FIRST: a file-write failure leaves no episode behind. */
-async function writeSummaryFirst(path: string, summary: string): Promise<void> {
+/**
+ * Replace the prose file with the summary. Always called AFTER the archive
+ * episode commits: a file-write failure then leaves a harmless duplicate
+ * episode (old content in both places), never lost working memory.
+ */
+async function writeSummary(path: string, summary: string): Promise<void> {
   await fs.mkdir(dirname(path), { recursive: true });
   await fs.writeFile(path, summary.endsWith("\n") ? summary : `${summary}\n`, "utf8");
 }
@@ -162,8 +187,9 @@ export async function consolidateMemory(
       // the `memory` rows this archive covers.
       const tags = options.tags ?? [encodeProjectTag("consolidation", scope), agent];
 
-      await writeSummaryFirst(memoryPath, summary);
-
+      // Archive FIRST, then replace the prose: a store failure leaves the
+      // file byte-identical (nothing lost), and a later file-write failure
+      // leaves a harmless duplicate episode the next Consolidation supersedes.
       const episode = store.addEpisode({
         source: "consolidation",
         content: currentContent,
@@ -172,6 +198,8 @@ export async function consolidateMemory(
         runId,
       });
 
+      await writeSummary(memoryPath, summary);
+
       // Mark the archived `memory` rows as superseded by this consolidation
       // so decay/tree treat them as historical rather than active knowledge.
       // Per-scope: only this user/run/project's rows are covered; other scopes
@@ -179,7 +207,10 @@ export async function consolidateMemory(
       store.markSupersededByConsolidation({ project: scope, userId, runId }, episode.id);
 
       if (options.autoPrune !== false) {
-        await pruneStaleEpisodes(agent, { db: store.rawDb });
+        await pruneStaleEpisodes(agent, {
+          db: store.rawDb,
+          scope: { project: options.projectDir, userId, runId },
+        });
       }
 
       return consolidationResult(agent, currentContent, summary, episode.id);
@@ -236,9 +267,9 @@ export interface ConsolidateUserPreferencesOptions {
  * Consolidate the agent's global user preferences (Ticket 07).
  *
  * Mirrors the MEMORY flow under the same safety contract — char-cap
- * validation, injection screening, file lock, write-summary-first, old
- * content archived as a global `consolidation` episode, prune after —
- * while marking nothing: preferences have no episode counterparts to
+ * validation, injection screening, structure screening, file lock,
+ * archive-first (duplicate-on-failure), old content archived as a global
+ * `consolidation` episode, scoped prune after — while marking nothing: preferences have no episode counterparts to
  * archive, so no `memory` rows are covered and other scopes stay Active.
  *
  * Always global: USER.md has no project-scoped variant, so there is no
@@ -260,19 +291,23 @@ export async function consolidateUserPreferences(
       // Global consolidation episode, mirroring the MEMORY global tag shape.
       const tags = options.tags ?? [encodeProjectTag("consolidation", toScope(undefined)), agent];
 
-      await writeSummaryFirst(userPath, summary);
-
+      // Archive FIRST, then replace the prose (same duplicate-on-failure
+      // contract as the MEMORY path above).
       const episode = store.addEpisode({
         source: "consolidation",
         content: currentContent,
         tags,
       });
 
+      await writeSummary(userPath, summary);
+
       // Mark nothing: preference bullets have no episode counterparts, so
       // consolidation here never retires `memory` rows in any scope.
 
       if (options.autoPrune !== false) {
-        await pruneStaleEpisodes(agent, { db: store.rawDb });
+        // Global Scope only: a USER Consolidation must never consume another
+        // project's rows.
+        await pruneStaleEpisodes(agent, { db: store.rawDb, scope: {} });
       }
 
       return consolidationResult(agent, currentContent, summary, episode.id);
