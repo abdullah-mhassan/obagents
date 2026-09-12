@@ -104,8 +104,19 @@ export function projectMatchClause(
     // even though Global Scope owns them on write surfaces (the strict branch
     // below matches them explicitly). The memory disjunct therefore mirrors
     // that strict NULL/empty inclusion so ownership holds on reads too.
+    // Global Scope itself owns every row WITHOUT a concrete project tag,
+    // regardless of source: when the requested scope is the sentinel, rows
+    // with no project path in their tags (neutral shape, NULL, or empty —
+    // e.g. untagged consolidations, tool-call/action rows, freeform-tagged
+    // episodes) belong to it. Project-tagged rows carry `/`, `\`, or a
+    // drive-letter `:` and stay hidden, so cross-project disclosure is still
+    // closed while undefined-scope reads show Global Scope only.
+    const unownedShape =
+      scope === GLOBAL_PROJECT_TAG
+        ? ` OR (${neutralShape} OR ${col} IS NULL OR ${col} = '')`
+        : "";
     return {
-      clause: `AND (((${src} = 'skill' OR ${src} = 'consolidation') AND ${neutralShape}) OR ${col} LIKE '%,${globalEscaped}' ${esc} OR ${col} = '${GLOBAL_PROJECT_TAG}' OR (${src} = 'memory' AND (${neutralShape} OR ${col} IS NULL OR ${col} = '')) OR ${projectCondition})`,
+      clause: `AND (((${src} = 'skill' OR ${src} = 'consolidation') AND ${neutralShape}) OR ${col} LIKE '%,${globalEscaped}' ${esc} OR ${col} = '${GLOBAL_PROJECT_TAG}' OR (${src} = 'memory' AND (${neutralShape} OR ${col} IS NULL OR ${col} = '')) OR ${projectCondition}${unownedShape})`,
       params: projectParams,
     };
   }

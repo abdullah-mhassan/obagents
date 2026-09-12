@@ -6,6 +6,7 @@ import { compileAgentContext } from "../../vault/compiler.js";
 import { vaultSync, vaultSyncEngine } from "../../vault/sync.js";
 import { CONSOLIDATION_TARGETS, consolidateCoreFile } from "../../memory/consolidation.js";
 import { resolve } from "node:path";
+import { normalizeProjectPath } from "../../vault/project.js";
 import { errorResult, jsonResult, logToolCall, messageOf, optionalBoolean, type RegisterToolsOptions } from "./utils.js";
 import { CORE_TARGETS } from "../../utils/constants.js";
 
@@ -106,23 +107,39 @@ export function registerHiveTools(
 
   server.tool(
     "link_agent",
-    `Assign an existing agent to a specific project workspace. This injects the agent's context into the project. projectPath defaults to the current working directory if omitted. Valid targets: [${CORE_TARGETS.join(", ")}].`,
-    { name: z.string(), targets: z.array(z.string()), projectPath: z.string().optional() },
-    async ({ name, targets, projectPath }) => {
-      return runHiveAction(agentName, "link_agent", { name, targets, projectPath }, options, async (reportProject) => {
+    `Assign an existing agent to a specific project workspace. This injects the agent's context into the project. projectPath defaults to the current working directory if omitted. Valid targets: [${CORE_TARGETS.join(", ")}]. Extending a non-empty roster requires extendRoster: true.`,
+    { name: z.string(), targets: z.array(z.string()), projectPath: z.string().optional(), extendRoster: z.boolean().optional() },
+    async ({ name, targets, projectPath, extendRoster }) => {
+      return runHiveAction(agentName, "link_agent", { name, targets, projectPath, extendRoster }, options, async (reportProject) => {
         const validated = validateAgentName(name);
 
         // Trust boundary: the gateway may only link into its own project tree.
         // Resolve the requested project through the gateway so a model cannot
         // name an arbitrary directory and write config files into it. Linking
         // is a bootstrap operation: the project roster may legitimately be
-        // empty before the first link.
+        // empty before the first link. A symlinked projectPath is resolved to
+        // its real location before containment so it cannot escape the tree.
         let projectDir: string | undefined;
         if (options.resolveGateway) {
+          // The gateway owns containment: it canonicalizes (symlink-resolving)
+          // before checking the startup tree, so pass the raw path through.
           const resolved = await options.resolveGateway({ project: projectPath, allowEmptyRoster: true });
           projectDir = resolved.projectDir;
         } else {
-          projectDir = projectPath ? resolve(projectPath) : options.projectDir;
+          projectDir = projectPath ? normalizeProjectPath(projectPath) : options.projectDir;
+        }
+
+        // Roster guard: pulling an unrelated agent into a populated roster
+        // would grant its memory to another project via consult/read_state.
+        // Bootstrap (empty roster) and re-linking a member stay open;
+        // extending the roster needs the explicit extendRoster flag.
+        if (projectDir) {
+          const roster = await vaultSyncEngine.getAgentsForProject(projectDir);
+          if (roster.length > 0 && !roster.includes(validated) && extendRoster !== true) {
+            throw new Error(
+              `Agent "${validated}" is not linked to project "${projectDir}". Linked agents: ${roster.join(", ")}. Pass extendRoster: true to extend the roster.`,
+            );
+          }
         }
         reportProject(projectDir);
 

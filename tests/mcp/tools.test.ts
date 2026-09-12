@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtemp, rm, readFile, writeFile, mkdir, access } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, mkdir, access, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -10,6 +10,9 @@ import { createAgent, agentExists } from "../../src/vault/agent.js";
 import { openDatabase, type DatabaseType } from "../../src/memory/db.js";
 import { registerTools } from "../../src/mcp/index.js";
 import { createGatewayContext } from "../../src/mcp/gateway.js";
+import { createGatewayMcpServer } from "../../src/mcp/server.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { NAME_PATTERN } from "../../src/utils/constants.js";
 import { searchHistory, addEpisode, listEpisodes } from "../../src/memory/fts.js";
 import { encodeProjectTag } from "../../src/memory/project-tag.js";
@@ -431,7 +434,9 @@ describe("Layer-1 tool call logging", () => {
     try {
       await tools.get("link_agent")!.handler({ name: "worker-one", targets: ["cursor"], projectPath: tmpProjPath });
 
-      const linkHits = searchHistory(db, "tool=link_agent", { agentName: "mcp-test" });
+      // Scope Containment: undefined scope reads Global Scope only, so the
+      // project-tagged log needs the explicit global:true all-scopes read.
+      const linkHits = searchHistory(db, "tool=link_agent", { agentName: "mcp-test", global: true });
       expect(linkHits.some((h) => h.source === "tool-call" && h.content.includes("tool=link_agent"))).toBe(true);
     } finally {
       await rm(tmpProjPath, { recursive: true, force: true });
@@ -469,7 +474,9 @@ describe("Layer-1 tool call logging", () => {
     });
     expect(result.isError).toBeFalsy();
 
-    const hits = searchHistory(db, "tool=consolidate_agent", { agentName: agent });
+    // Scope Containment: the log lands under the acting project, so the
+    // explicit global:true all-scopes read is needed from outside that scope.
+    const hits = searchHistory(db, "tool=consolidate_agent", { agentName: agent, global: true });
     const logged = hits.find((h) => h.source === "tool-call");
     expect(logged).toBeDefined();
     expect(logged?.tags).toBe(encodeProjectTag("tool-call", subProject));
@@ -796,5 +803,117 @@ describe("consolidate_agent tool", () => {
     const body = parseBody(result) as { success: boolean };
     expect(body.success).toBe(true);
     expect((await readFile(memoryPath, "utf8")).trim()).toBe("sub summary");
+  });
+});
+
+describe("gateway containment escapes and roster extension (real client validation)", () => {
+  beforeEach(async () => { await setupAgent(); });
+  afterEach(teardown);
+
+  async function withGatewayClient(projectDir: string, fn: (client: Client) => Promise<void>): Promise<void> {
+    const server = createGatewayMcpServer(projectDir);
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await server.connect(serverT);
+    await client.connect(clientT);
+    try {
+      await fn(client);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+
+  it("a symlinked directory inside the startup tree cannot write outside it", async () => {
+    const agent = "mcp-test";
+    const startupProject = join(tmpRoot, "gateway-symlink-root");
+    await mkdir(startupProject, { recursive: true });
+    const outsideProject = join(tmpRoot, "gateway-symlink-outside");
+    await mkdir(outsideProject, { recursive: true });
+    const linkPath = join(startupProject, "linked-sub");
+    try {
+      await symlink(outsideProject, linkPath);
+    } catch {
+      // Symlinks unavailable in this environment; skip gracefully.
+      return;
+    }
+
+    await vaultGraph.link(agent, ["generic"], startupProject);
+    const outsideMemoryPath = getCoreFilePath(agent, "MEMORY.md", outsideProject);
+    const beforeExists = await exists(outsideMemoryPath);
+
+    await withGatewayClient(startupProject, async (client) => {
+      const res = await client.callTool({
+        name: "consolidate_agent",
+        arguments: { name: agent, summary: "symlink escape attempt", project: linkPath },
+      });
+      expect(res.isError).toBe(true);
+      expect(JSON.stringify(res.content)).toContain("outside");
+    });
+
+    // No write landed outside the startup tree.
+    expect(await exists(outsideMemoryPath)).toBe(beforeExists);
+  });
+
+  it("link_agent cannot pull an unrelated agent into another project's roster without an explicit flag", async () => {
+    const hostAgent = "roster-host";
+    const outsiderAgent = "roster-outsider";
+    if (!agentExists(hostAgent)) await createAgent(hostAgent, { description: "host" });
+    if (!agentExists(outsiderAgent)) await createAgent(outsiderAgent, { description: "outsider" });
+
+    const projectDir = join(tmpRoot, "gateway-roster-proj");
+    await mkdir(projectDir, { recursive: true });
+
+    await withGatewayClient(projectDir, async (client) => {
+      // Bootstrap: empty roster accepts the first link without a flag.
+      const first = await client.callTool({
+        name: "link_agent",
+        arguments: { name: hostAgent, targets: ["generic"], projectPath: projectDir },
+      });
+      expect(first.isError).toBeFalsy();
+
+      // Second, unrelated agent without the flag is rejected.
+      const rejected = await client.callTool({
+        name: "link_agent",
+        arguments: { name: outsiderAgent, targets: ["generic"], projectPath: projectDir },
+      });
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected.content)).toContain("extendRoster");
+
+      const rosterAfterReject = await vaultGraph.getAgentsForProject(projectDir);
+      expect(rosterAfterReject).toContain(hostAgent);
+      expect(rosterAfterReject).not.toContain(outsiderAgent);
+
+      // Explicit flag extends the roster.
+      const allowed = await client.callTool({
+        name: "link_agent",
+        arguments: { name: outsiderAgent, targets: ["generic"], projectPath: projectDir, extendRoster: true },
+      });
+      expect(allowed.isError).toBeFalsy();
+
+      const rosterAfterAllow = await vaultGraph.getAgentsForProject(projectDir);
+      expect(rosterAfterAllow).toEqual(expect.arrayContaining([hostAgent, outsiderAgent]));
+    });
+  });
+
+  it("gateway default path rejects a stale Active Runtime Agent outside the roster", async () => {
+    const memberAgent = "roster-member";
+    if (!agentExists(memberAgent)) await createAgent(memberAgent, { description: "member" });
+    const projectDir = join(tmpRoot, "gateway-stale-active");
+    await mkdir(projectDir, { recursive: true });
+    await vaultGraph.link(memberAgent, ["generic"], projectDir);
+
+    // Corrupt the Project Config: active points at an agent never linked here.
+    const { projectVault } = await import("../../src/vault/project.js");
+    await projectVault.updateProjectConfig(projectDir, (config) => ({
+      ...config,
+      activeAgent: "mcp-test",
+    }));
+
+    await withGatewayClient(projectDir, async (client) => {
+      const res = await client.callTool({ name: "read_state", arguments: {} });
+      expect(res.isError).toBe(true);
+      expect(JSON.stringify(res.content)).toContain("not linked");
+    });
   });
 });

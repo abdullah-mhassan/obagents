@@ -1,5 +1,6 @@
-import { resolve, relative, isAbsolute } from "node:path";
+import { relative, isAbsolute } from "node:path";
 import { agentExists, validateAgentName } from "../vault/agent.js";
+import { normalizeProjectPath } from "../vault/project.js";
 import { vaultSyncEngine } from "../vault/sync.js";
 
 export interface GatewayResolution {
@@ -24,13 +25,21 @@ export interface GatewayContext {
  * Client-supplied `project` values are constrained to that tree (the startup
  * project or its subdirectories) so a tool call can never spoof another
  * project's memory or inject files into an arbitrary directory.
+ *
+ * Paths are canonicalized with the shared ProjectVault seam
+ * (`normalizeProjectPath`: symlink-resolving with a lexical fallback) so
+ * containment decisions and project-tag hashing agree on one canonical form.
  */
+function canonicalForContainment(p: string): string {
+  return normalizeProjectPath(p);
+}
+
 export function createGatewayContext(cwd: string): GatewayContext {
-  const startupProject = resolve(cwd);
+  const startupProject = canonicalForContainment(cwd);
   return {
     cwd: startupProject,
     async resolve(args) {
-      const requested = resolve(args.project ?? startupProject);
+      const requested = canonicalForContainment(args.project ?? startupProject);
 
       if (!isInside(startupProject, requested)) {
         throw new Error(
@@ -58,6 +67,14 @@ export function createGatewayContext(cwd: string): GatewayContext {
       } else {
         const active = await vaultSyncEngine.getActiveAgentForProject(projectDir);
         agent = active ?? roster[0] ?? "";
+        // Same membership check on the default path: a stale Active Runtime
+        // Agent entry pointing outside the roster must not silently serve
+        // another scope's memory.
+        if (agent && roster.length > 0 && !roster.includes(agent)) {
+          throw new Error(
+            `Agent "${agent}" is not linked to project "${projectDir}". Linked agents: ${roster.join(", ")}`,
+          );
+        }
       }
 
       if (agent && !agentExists(agent)) {

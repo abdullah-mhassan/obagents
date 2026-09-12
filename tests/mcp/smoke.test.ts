@@ -35,7 +35,9 @@ function parse(res: CallResult): any {
 function memoryContains(dbPathAgent: string, content: string): boolean {
   const db = openDatabase({ agentName: dbPathAgent });
   try {
-    const hits = searchHistory(db, content, { agentName: dbPathAgent });
+    // Scope Containment: undefined scope reads Global Scope only, so the
+    // project-tagged write needs the explicit global:true all-scopes read.
+    const hits = searchHistory(db, content, { agentName: dbPathAgent, global: true });
     return hits.some((h) => h.source === "memory" && h.content.includes(content));
   } finally {
     db.close();
@@ -84,7 +86,7 @@ describe("MCP Hive gateway day-in-life (in-process client)", () => {
       // Build the roster: host is linked first and becomes the Active Runtime Agent.
       const linkHost = parse(await client.callTool({ name: "link_agent", arguments: { name: "host", targets: ["cursor"], projectPath: project } }));
       expect(linkHost.success).toBe(true);
-      const linkWorker = parse(await client.callTool({ name: "link_agent", arguments: { name: "worker", targets: ["cursor"], projectPath: project } }));
+      const linkWorker = parse(await client.callTool({ name: "link_agent", arguments: { name: "worker", targets: ["cursor"], projectPath: project, extendRoster: true } }));
       expect(linkWorker.success).toBe(true);
 
       // Default targeting writes to the Active Runtime Agent (host).

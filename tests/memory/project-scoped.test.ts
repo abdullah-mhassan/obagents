@@ -266,4 +266,26 @@ describe("project-scoped memory", () => {
     expect(() => validateAgentName("../traversal")).toThrow();
     expect(() => validateAgentName("foo/bar")).toThrow();
   });
+
+  it("unlinked-cwd reads (undefined scope) show Global Scope rows only", async () => {
+    const { GLOBAL_PROJECT_TAG } = await import("../../src/utils/constants.js");
+    const agent = "scoped-agent";
+    addEpisode(db, { agentName: agent, source: "memory", content: "alpha quinoa harvest fact", tags: `milestone,${PROJECT_A}` });
+    addEpisode(db, { agentName: agent, source: "memory", content: "beta quinoa harvest fact", tags: `milestone,${PROJECT_B}` });
+    addEpisode(db, { agentName: agent, source: "memory", content: "global quinoa harvest fact", tags: `milestone,${GLOBAL_PROJECT_TAG}` });
+
+    // Undefined scope coerces to Global Scope: project rows stay invisible.
+    const hits = searchHistory(db, "quinoa", { agentName: agent, project: undefined });
+    expect(hits.length).toBe(1);
+    expect(hits[0]!.content).toContain("global quinoa");
+
+    // Explicit global:true remains the only all-scopes read.
+    const all = searchHistory(db, "quinoa", { agentName: agent, global: true });
+    expect(all.length).toBe(3);
+
+    const markdown = generateMemoryTree(agent, { db, projectDir: undefined });
+    expect(markdown).toContain("global quinoa harvest fact");
+    expect(markdown).not.toContain("alpha quinoa harvest fact");
+    expect(markdown).not.toContain("beta quinoa harvest fact");
+  });
 });

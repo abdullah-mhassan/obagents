@@ -234,9 +234,12 @@ function agentProjectFilter(options: SearchOptions): {
   clause: string;
   params: (string | number)[];
 } {
+  // Scope Containment: undefined coerces to the Global Scope sentinel via
+  // toScope (the write-path rule), so an unlinked cwd reads Global Scope
+  // only. The explicit `global: true` flag stays the sole all-scopes read.
   const projectMatch = options.global
     ? { clause: "", params: [] as string[] }
-    : projectMatchClause(options.project, "e", true);
+    : projectMatchClause(toScope(options.project), "e", true);
   // Scope Containment per dimension: user/run filters are always restrictive.
   // Omitted user is local owner, omitted run is durable — never a wildcard,
   // even when `global` widens the project dimension.
