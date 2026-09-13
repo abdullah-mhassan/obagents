@@ -82,14 +82,14 @@ OB Agents ships a **verified core target set** (`CORE_TARGETS`): of the 8 core t
 
 | Target | Uses MCP? | Config file written | Wiring mechanism |
 |--------|-----------|---------------------|------------------|
-| cursor | ✅ | `.cursor/mcp.json` | mcpServers |
-| copilot | ✅ | `~/.vscode/mcp.json` | servers |
-| claude-code | ✅ | `~/.claude.json` (global) | mcpServers |
-| opencode | ✅ | `opencode.json` | opencode |
-| codex | ✅ | `codex mcp add obagents` (exec) | CLI |
-| antigravity | ✅ | `~/.gemini/config/mcp_config.json` | mcpServers |
-| command-code | ✅ | `~/.commandcode/mcp.json` (global) | mcpServers (stdio) |
-| generic | ❌ | `AGENT.md` | instructions only |
+| `cursor` | ✅ | `~/.cursor/mcp.json` | mcpServers |
+| `copilot` | ✅ | `~/.vscode/mcp.json` | servers |
+| `claude-code` | ✅ | `~/.claude.json` (global) | mcpServers |
+| `opencode` | ✅ | `~/.config/opencode/opencode.json` | opencode |
+| `codex` | ✅ | `codex mcp add obagents` (exec) | CLI |
+| `antigravity` | ✅ | `~/.gemini/config/mcp_config.json` | mcpServers |
+| `command-code` | ✅ | `~/.commandcode/mcp.json` (global) | mcpServers (stdio) |
+| `generic` | ❌ | `AGENT.md` | instructions only |
 
 **Notes:**
 - `codex` does not write a config file — it registers the per-project server via the `codex mcp add obagents-<projectHash> -- <bin> serve --project <dir>` CLI command at link time and removes it with `codex mcp remove obagents-<projectHash>` at clean time (kept while a roster-mate still uses it). The `--scope user` flag is passed **only when the installed Codex CLI supports it** — the CLI shape is probed at runtime (`codex mcp add --help`) rather than hard-coded.

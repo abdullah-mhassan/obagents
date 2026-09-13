@@ -1,4 +1,4 @@
-import Database from "better-sqlite3";
+import { createRequire } from "node:module";
 import type { Database as DatabaseType } from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -7,6 +7,54 @@ import { DB_FILE_NAME, executeSchema } from "./schema.js";
 
 export type { Episode } from "./schema.js";
 export type { DatabaseType };
+
+/**
+ * `better-sqlite3` ships a native binding, so it is loaded lazily (first
+ * `openDatabase` call) rather than at module top level. A broken or missing
+ * native build must fail only the commands that touch the episodic store —
+ * every other command, including `--help`, keeps working. `schema.ts`
+ * already imports the type only, and this module is the single runtime
+ * importer, so deferring here covers the whole CLI.
+ */
+type DatabaseConstructor = new (
+  path: string,
+  options?: Record<string, unknown>,
+) => DatabaseType;
+
+let cachedConstructor: DatabaseConstructor | null = null;
+
+function nativeBindingError(cause: unknown): Error {
+  return new Error(
+    "The memory store needs the better-sqlite3 native binding, which could not be loaded. " +
+      "Run `pnpm rebuild better-sqlite3` (then `pnpm approve-builds` if prompted) and retry. " +
+      "Commands that do not touch agent memory are unaffected.",
+    { cause },
+  );
+}
+
+function loadDatabaseConstructor(): DatabaseConstructor {
+  if (!cachedConstructor) {
+    let loaded: unknown;
+    try {
+      const require = createRequire(import.meta.url);
+      loaded = require("better-sqlite3");
+    } catch (err) {
+      throw nativeBindingError(err);
+    }
+    const ctor = (loaded as { default?: DatabaseConstructor }).default ?? (loaded as DatabaseConstructor);
+    // The binding itself loads on first construction, not on require
+    // (`bindings()` runs inside the constructor), so probe it now: a broken
+    // build must fail here with guidance, not deep inside a command.
+    try {
+      const probe = new ctor(":memory:");
+      probe.close();
+    } catch (err) {
+      throw nativeBindingError(err);
+    }
+    cachedConstructor = ctor;
+  }
+  return cachedConstructor;
+}
 
 export interface DatabaseOptions {
   agentName: string;
@@ -21,6 +69,7 @@ export function openDatabase(options: DatabaseOptions): DatabaseType {
   if (dbPath !== ":memory:" && !options.readonly) {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
+  const Database = loadDatabaseConstructor();
   const db = new Database(dbPath, options.readonly ? { readonly: true } : undefined);
   if (!options.readonly) {
     applyWalAndSchema(db);

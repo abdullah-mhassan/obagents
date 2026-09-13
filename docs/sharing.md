@@ -31,11 +31,17 @@ compiled state; `obagents sync` re-applies it.
 
 - **Cross-process write lock.** `project.json` (`.obagents-project.json`),
   `agents.json`, and per-agent `agent.json` writes are serialized across OS
-  processes via an exclusive lockfile (`<store>.lock`, `O_EXCL` create, owner
-  `pid`+`ts` written and `fsync`ed). Stale locks (dead owner pid, or older than
-  30 s) are reclaimed; acquisition retries with jittered backoff. This makes
-  two `obagents serve` gateways or concurrent CLI invocations on the same
-  project safe against lost read-modify-write updates.
+  processes via an exclusive lockfile (`<store>.lock`). Acquisition is atomic
+  without ever exposing an empty lockfile: the contender writes its owner
+  `pid`+`ts` record to a temp file in the same directory, then hard-links it
+  into place (`link()` fails with `EEXIST` when the lock is held). There is no
+  `fsync` in the lock path. A lock is stale — and reclaimed by the next
+  contender — only when its owner pid is dead, or when its contents are
+  unparseable (a crash remnant mid-write) and older than 10 minutes. A
+  parseable lock whose owner is alive is never reclaimed by age. Acquisition
+  retries with jittered backoff. This makes two `obagents serve` gateways or
+  concurrent CLI invocations on the same project safe against lost
+  read-modify-write updates.
 - **In-process fast path.** The existing `withLock` promise-chain still
   serializes callers inside one process; the file lock is acquired first and
   released last, so ordering is preserved.
@@ -58,10 +64,11 @@ compiled state; `obagents sync` re-applies it.
 
 - Passive config files are **snapshots by design** — nothing watches them.
   If you want near-live injection, re-run `obagents sync` (or use the gateway).
-- The three metadata stores are locked per-store, not as one atomic
-  transaction. A hard crash mid `link`/`unlink` can still leave metadata
-  partially updated; the registry + `obagents diff`/`sync` repair path is the
-  recovery mechanism.
+- The three metadata stores are locked per-store, with a journal making
+  `link`/`unlink` graph updates recoverable. A hard crash mid-operation can
+  still leave an unfinished entry behind; `obagents doctor` reports every
+  disagreement and `obagents doctor --fix` rolls it forward and reconciles
+  the stores.
 - Lock files live next to their target (`<store>.lock`) and are unlinked on
   release and on process exit. A `SIGKILL` can leave one behind; the next
   writer reclaims it via stale-lock recovery.

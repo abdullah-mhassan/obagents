@@ -27,6 +27,9 @@ List all agents in the vault. Shows names, creation dates, and per-project linke
 
 Open one of the agent's files (`soul`, `memory`, `user`) in `$EDITOR`.
 
+- `-g, --global`: Edit the vault-level file instead of the project-scoped one.
+- `-p, --project <path>`: Edit the file scoped to a specific project (default: current project, falling back to the vault-level file's Global Scope when outside any linked project).
+
 ### `obagents delete <agent>`
 
 Delete an agent from the vault entirely. Resolves all project/target associations, outputs a cleanup plan, removes target integrations across all linked projects first, and deletes vault data last (failing closed on error).
@@ -45,13 +48,14 @@ Set the active runtime agent for the Hive in the current project. Rewrites the c
 
 Inject the compiled agent brain into the target tool's configuration in the current directory with transactional failure-safety.
 
-- `-t, --target <tool>`: Specific tool to target. Supported targets (the verified core set): `claude-code`, `cursor`, `codex`, `opencode`, `antigravity`, `copilot`, `generic`. Demoted/legacy targets (e.g. `windsurf`, `roo`, `continue`, `kilo`, `grok`, `qwen`, `pi`, `swe-agent`, `aider`, `command-code`) can no longer be linked — they remain available to `unlink` only, for cleaning up old wiring.
+- `-t, --target <target>`: Target to link (`claude-code`, `cursor`, `codex`, `opencode`, `antigravity`, `copilot`, `command-code`, `generic` — the verified core set). Repeatable and comma-separated: `--target cursor --target generic`, or `--target cursor,generic`. If omitted, prompts interactively. Targets outside the core (e.g. `windsurf`, `roo`, `continue`, `kilo`, `grok`, `qwen`, `pi`, `swe-agent`, `aider`) are unlink-only legacy: linking them fails, while `unlink` still cleans up their old wiring.
+- `-p, --project <path>`: Project directory to link into (default: current directory). A subdirectory resolves to its ancestor project root, so links always key the canonical project identity.
 - `--dry-run`: Show what would be written without making changes. Enforces a hard no-write contract across graph updates, target files, global settings, MCP registrations, and external CLI hooks.
 - `-f, --force`: Overwrite conflicting non-OB Agents content.
 - `--replace`: Replace the existing target set instead of unioning new targets into it (default link is additive).
 
 > **Target Content Modes & MCP Naming**
-> - **MCP Targets:** MCP-capable core targets (`cursor`, `copilot`, `claude-code`, `opencode`, `codex`, `antigravity`) receive the compact Hive roster and register the single `obagents` global gateway MCP server.
+> - **MCP Targets:** MCP-capable core targets (`cursor`, `copilot`, `claude-code`, `opencode`, `codex`, `antigravity`, `command-code`) receive the compact Hive roster and register one gateway MCP entry per project (`obagents-<projectHash>` pinned with `serve --project <dir>`), so two projects sharing a Target never re-point each other's routing.
 > - **Passive Target:** `generic` (no MCP) receives the compact Hive roster PLUS the active agent's compiled `SOUL.md`, project-scoped `MEMORY.md`, and `USER.md` content injected into `AGENT.md`.
 > - **Fail-loud wiring:** if a target's MCP registration fails (e.g. the Codex CLI rejects the registration), `link` exits non-zero instead of printing a warning and claiming success.
 
@@ -59,8 +63,8 @@ Inject the compiled agent brain into the target tool's configuration in the curr
 
 Remove the injected OB Agents configuration from the target tool.
 
-- `-t, --target <tool>`: Specific tool to unlink.
-- `--all`: Unlink from every target this agent is currently linked to in the current project.
+- `-t, --target <target>`: Specific Target to unlink (any of the 17 catalog entries, so legacy wiring can be cleaned up). Repeatable and comma-separated, like `link`.
+- `--all`: Unlink from every target this agent is currently linked to in the current project. Mutually exclusive with `--target`.
 - `--dry-run`: Show what would be unlinked without making changes.
 
 ### `obagents sync [agent]`
@@ -75,6 +79,15 @@ Show drift between the linked project files and the freshly compiled agent state
 
 - `-p, --project <path>`: Project directory to inspect (default: current directory).
 - `--fix`: Re-link any drifted or missing targets to bring them back in sync.
+
+When the project lists linked agents but none of their targets can be inspected (the Link Graph disagrees with the agent stores), `diff` exits non-zero and points at `obagents doctor --fix` instead of passing silently — a CI gate never goes green on a broken project.
+
+### `obagents doctor`
+
+Check the Link Graph for disagreement between its three metadata stores (Project Config, Agent Metadata, Registry) and for unfinished link operations. Reports every disagreement and exits non-zero when any is found.
+
+- `-p, --project <path>`: Project directory to include (default: current directory).
+- `--fix`: Roll forward any unfinished operation, reconcile the stores, and re-check. No-op when everything is already consistent. Disagreements that cannot be reconciled automatically must be moved aside by hand, then `--fix` re-run.
 
 ## Memory
 
@@ -100,6 +113,20 @@ Rebuild the `episodes.jsonl` mirror from SQLite `state.db`.
 
 Rebuild SQLite `state.db` from the `episodes.jsonl` mirror. Restores only the mirrored Episodes, with archival links intact — it cannot recover pruned history (pruning rewrites the mirror from the DB, so pruned Episodes are gone from both stores). When the live DB holds Episodes newer than the mirror, the command warns that rebuilding would drop them; run `memory rebuild-jsonl` first if the DB is the source of truth.
 
+### `obagents memory prune <agent>`
+
+Prune stale tool-call Episodes (older than the retention window) and superseded memory entries. Contained to the agent's own store; consolidation-scoped rows of other projects are never touched.
+
+- `-d, --days <number>`: Retention period in days for tool calls (default 30).
+- `--dry-run`: Preview the prune counts without deleting anything.
+
+### `obagents memory tree <agent>`
+
+Generate and output the categorized Markdown memory tree (Active Knowledge only: archived and superseded Episodes are excluded).
+
+- `-g, --global`: Target the Global Scope instead of the current project.
+- `-p, --project <path>`: Target a specific project.
+
 ## MCP Server & Gateway
 
 ### `obagents serve`
@@ -110,8 +137,9 @@ Run the MCP Hive gateway (Active Layer) for a project or environment. Provides d
 
 ### `obagents gateway install`
 
-Ensure user-level (global) MCP entries for the `obagents` gateway across all core global-capable tools (cursor, copilot, claude-code, opencode, codex, antigravity). Automatically cleans up stale per-agent entries.
+Ensure per-project MCP entries for the `obagents` gateway across all core MCP-capable Targets (cursor, copilot, claude-code, opencode, codex, antigravity, command-code). Automatically cleans up stale per-agent entries.
 
+- `-p, --project <path>`: Project directory to register (default: current directory). Each project owns its own `obagents-<projectHash>` entry.
 - `--dry-run`: Show what would be installed without making changes.
 
 ### `obagents gateway status`
@@ -122,8 +150,9 @@ List registration status of the `obagents` gateway across supported tools (globa
 
 ### `obagents gateway uninstall`
 
-Remove user-level (global) MCP entries for the `obagents` gateway across all core global-capable tools.
+Remove per-project MCP entries for the `obagents` gateway across all core MCP-capable Targets.
 
+- `-p, --project <path>`: Project directory to unregister (default: current directory).
 - `--dry-run`: Show what would be uninstalled without making changes.
 
 ---

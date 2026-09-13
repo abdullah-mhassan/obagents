@@ -32,7 +32,7 @@ export function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 // (e.g. two `obagents serve` MCP gateways or concurrent CLI invocations
 // touching the same project/registry/agent metadata). It is backed by an
 // exclusive lockfile: the winner is the only process that can create the lock
-// path with O_EXCL (`"wx"`). Contenders poll with a small jittered backoff and
+// path (temp file + atomic `link()`). Contenders poll with a small jittered backoff and
 // release by unlinking the lock file, so a crash leaves a stale lock behind
 // that must be recovered (see `isLockStale`).
 // ---------------------------------------------------------------------------
