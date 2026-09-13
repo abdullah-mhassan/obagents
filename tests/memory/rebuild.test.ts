@@ -37,8 +37,8 @@ describe("Disaster Recovery (rebuild.ts)", () => {
 
     try {
       const ep1 = addEpisode(db, { agentName, source: "memory", content: "First entry", tags: ["v1"] });
-      const ep2 = addEpisode(db, { agentName, source: "skill", content: "Learned skill", tags: ["skill"] });
-      const ep3 = addEpisode(db, {
+      addEpisode(db, { agentName, source: "skill", content: "Learned skill", tags: ["skill"] });
+      addEpisode(db, {
         agentName,
         source: "memory",
         content: "Second entry",

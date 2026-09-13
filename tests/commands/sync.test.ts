@@ -44,7 +44,6 @@ describe("sync (re-link across linkedProjects)", () => {
     await fs.writeFile(fileA, (await fs.readFile(fileA, "utf8")).replace("OB Agents", "OB Squad"), "utf8");
     expect((await diffProject(PROJECT_A)).targets.find((t) => t.key === "generic")?.status).toBe("drifted");
 
-    const meta = await getAgentMeta("odba");
     await syncAgentAcrossProjects("odba");
 
     expect((await diffProject(PROJECT_A)).targets.find((t) => t.key === "generic")?.status).toBe("in-sync");
@@ -60,10 +59,26 @@ describe("sync (re-link across linkedProjects)", () => {
       expect(report.agent).toBe("odba");
       expect(report.syncedCount).toBe(1);
       expect(report.projects).toHaveLength(1);
-      expect(report.projects[0].projectDir).toBe(PROJECT_A);
-      expect(report.projects[0].results[0].target).toBe("generic");
-      expect(report.projects[0].results[0].result.action).toBe("updated"); // Because it re-links
+      expect(report.projects[0]!.projectDir).toBe(PROJECT_A);
+      expect(report.projects[0]!.results[0]!.target).toBe("generic");
+      expect(report.projects[0]!.results[0]!.result.action).toBe("updated"); // Because it re-links
     }
+  });
+
+  it("sync --dry-run leaves drifted files byte-identical and still reports success", async () => {
+    await linkAgent("odba", { targets: ["generic"], projectDir: PROJECT_A });
+
+    const fileA = join(PROJECT_A, "AGENT.md");
+    await fs.writeFile(fileA, (await fs.readFile(fileA, "utf8")).replace("OB Agents", "OB Squad"), "utf8");
+    const driftedBytes = await fs.readFile(fileA, "utf8");
+    expect((await diffProject(PROJECT_A)).targets.find((t) => t.key === "generic")?.status).toBe("drifted");
+
+    const report = await syncAgentAcrossProjects("odba", { dryRun: true });
+
+    expect(report.status).toBe("success");
+    // The Hard Dry-Run Guarantee: the drift survives the dry run untouched.
+    expect(await fs.readFile(fileA, "utf8")).toBe(driftedBytes);
+    expect((await diffProject(PROJECT_A)).targets.find((t) => t.key === "generic")?.status).toBe("drifted");
   });
 
   it("fixDrift uses the active agent to recompile", async () => {

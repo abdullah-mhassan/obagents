@@ -33,7 +33,7 @@ describe("VaultSyncEngine rollback failure error handling", () => {
       if (targets[0] === "opencode") {
         throw new Error("Opencode application failed");
       }
-      return [{ target: targets[0]!, key: targets[0]!, result: { action: "injected", filePath: "/mock" } }];
+      return [{ target: targets[0]!, key: targets[0]!, result: { action: "created", filePath: "/mock" } }];
     });
 
     const mockRemove = vi.spyOn(mockTargetEngine, "removeTargets").mockResolvedValue([]);
@@ -94,7 +94,7 @@ describe("VaultSyncEngine rollback failure error handling", () => {
       if (targets[0] === "opencode") {
         throw new Error("Opencode apply error");
       }
-      return [{ target: targets[0]!, key: targets[0]!, result: { action: "injected", filePath: "/mock" } }];
+      return [{ target: targets[0]!, key: targets[0]!, result: { action: "created", filePath: "/mock" } }];
     });
 
     vi.spyOn(mockTargetEngine, "removeTargets").mockRejectedValue(new Error("Rollback remove error"));
@@ -124,9 +124,9 @@ describe("VaultSyncEngine rollback failure error handling", () => {
     await createAgent("my-agent");
     const mockTargetEngine = new TargetAdapterEngine();
 
-    const mockRemove = vi.spyOn(mockTargetEngine, "removeTargets").mockRejectedValue(new Error("Remove failed"));
+    vi.spyOn(mockTargetEngine, "removeTargets").mockRejectedValue(new Error("Remove failed"));
     const mockApply = vi.spyOn(mockTargetEngine, "applyTargets").mockResolvedValue([
-      { target: "cursor", key: "cursor", result: { action: "injected", filePath: "/mock" } },
+      { target: "cursor", key: "cursor", result: { action: "created", filePath: "/mock" } },
     ]);
 
     const mockGraph = new LinkGraph();

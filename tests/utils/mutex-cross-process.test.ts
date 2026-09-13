@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withCrossProcessLock, isLockStale } from "../../src/utils/mutex.js";
-
 function acquireAndWrite(lockPath: string, value: number): Promise<number> {
   // Simulate a read-modify-write that is NOT atomic: read, await, then write.
   // Only the cross-process lock prevents lost updates here.
@@ -117,4 +116,98 @@ describe("withCrossProcessLock", () => {
 
     expect(existsSync(lockPath)).toBe(false);
   });
+
+  it("serializes writers across separate OS processes with zero lost updates", async () => {
+    // Genuine cross-process contention: N child node processes perform
+    // read-modify-write increments against the same lockfile. In-process
+    // promise chains cannot serialize these — only the lockfile can.
+    const { spawn } = await import("node:child_process");
+    const { fileURLToPath, pathToFileURL } = await import("node:url");
+    const { writeFile } = await import("node:fs/promises");
+
+    const lockPath = join(tmpDir, "data.lock");
+    const counterPath = join(tmpDir, "counter.txt");
+    writeFileSync(counterPath, "0", "utf8");
+
+    const harnessDir = join(tmpDir, ".test-harness");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(harnessDir, { recursive: true });
+    const hooksPath = join(harnessDir, "ts-hooks.mjs");
+    const registerPath = join(harnessDir, "ts-register.mjs");
+    const childPath = join(harnessDir, "mutex-child.mjs");
+    await writeFile(
+      hooksPath,
+      `import { existsSync } from "node:fs";\n` +
+        `import { fileURLToPath } from "node:url";\n` +
+        `export async function resolve(specifier, context, next) {\n` +
+        `  try { return await next(specifier, context); }\n` +
+        `  catch (err) {\n` +
+        `    if (specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {\n` +
+        `      const resolved = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);\n` +
+        `      try { if (existsSync(fileURLToPath(resolved))) return { url: resolved.href, shortCircuit: true }; }\n` +
+        `      catch { }\n` +
+        `    }\n` +
+        `    throw err;\n` +
+        `  }\n` +
+        `}\n`,
+      "utf8",
+    );
+    await writeFile(
+      registerPath,
+      `import { register } from "node:module";\nregister("./ts-hooks.mjs", import.meta.url);\n`,
+      "utf8",
+    );
+    const testDir = join(fileURLToPath(import.meta.url), "..");
+    const mutexUrl = pathToFileURL(join(testDir, "../../src/utils/mutex.ts")).href;
+    await writeFile(
+      childPath,
+      `import { withCrossProcessLock } from ${JSON.stringify(mutexUrl)};\n` +
+        `import { readFileSync, writeFileSync } from "node:fs";\n` +
+        `const [lockPath, counterPath, increments] = process.argv.slice(2);\n` +
+        `for (let i = 0; i < Number(increments); i++) {\n` +
+        `  await withCrossProcessLock(lockPath, async () => {\n` +
+        `    const current = Number(readFileSync(counterPath, "utf8") || "0");\n` +
+        `    await new Promise((r) => setTimeout(r, 2));\n` +
+        `    writeFileSync(counterPath, String(current + 1), "utf8");\n` +
+        `  });\n` +
+        `}\n`,
+      "utf8",
+    );
+
+    const runChild = (): Promise<{ code: number; stderr: string }> =>
+      new Promise((done) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--experimental-strip-types",
+            "--no-warnings",
+            "--import",
+            registerPath,
+            childPath,
+            lockPath,
+            counterPath,
+            "5",
+          ],
+          { env: { ...process.env } },
+        );
+        let stderr = "";
+        child.stderr.on("data", (chunk) => {
+          stderr += String(chunk);
+        });
+        child.on("close", (code) => done({ code: code ?? -1, stderr }));
+        child.on("error", (err) => done({ code: -1, stderr: String(err) }));
+      });
+
+    const workers = 4;
+    const results = await Promise.all(
+      Array.from({ length: workers }, () => runChild()),
+    );
+    for (const result of results) {
+      expect(`${result.code} ${result.stderr}`).toBe("0 ");
+    }
+
+    // 4 processes x 5 increments with no lost update and no lockfile left.
+    expect(readFileSync(counterPath, "utf8")).toBe(String(workers * 5));
+    expect(existsSync(lockPath)).toBe(false);
+  }, 60_000);
 });

@@ -6,7 +6,6 @@ import { useMemoryFileSystem, useNodeFileSystem, fs } from "../../src/utils/fs.j
 import { diffProject, fixDrift, unifiedDiff } from "../../src/linker/diff.js";
 import { createMapper } from "../../src/linker/mappers/base.js";
 import { DESCRIPTORS } from "../../src/linker/mappers/declarations.js";
-import { compileTeamRoster } from "../../src/vault/roster.js";
 import { vaultSyncEngine, listUnlinkTargets } from "../../src/vault/sync.js";
 import { vaultGraph } from "../../src/vault/link-graph.js";
 import { targetAdapterEngine } from "../../src/linker/engine.js";

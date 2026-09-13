@@ -8,14 +8,12 @@ import * as dbModule from "../../src/memory/db.js";
 describe("consultAgentMemory", () => {
   let db: DatabaseType;
   let agentExistsSpy: any;
-  let normalizeSpy: any;
-  let openDbSpy: any;
 
   beforeEach(() => {
     db = openDatabase({ agentName: "test", inMemory: true });
     agentExistsSpy = vi.spyOn(agentModule, "agentExists").mockReturnValue(true);
-    normalizeSpy = vi.spyOn(agentModule, "normalizeAgentName").mockImplementation((name) => name);
-    openDbSpy = vi.spyOn(dbModule, "openDatabase").mockReturnValue(db);
+    vi.spyOn(agentModule, "normalizeAgentName").mockImplementation((name) => name);
+    vi.spyOn(dbModule, "openDatabase").mockReturnValue(db);
   });
 
   afterEach(() => {
@@ -63,8 +61,8 @@ describe("consultAgentMemory", () => {
     expect(outcome.guidance).toBe(SPARSE_CONSULT_GUIDANCE);
     
     // Check fallback results are returned in reverse chron order
-    expect(outcome.results[0].content).toBe("second memory");
-    expect(outcome.results[1].content).toBe("first memory");
+    expect(outcome.results[0]!.content).toBe("second memory");
+    expect(outcome.results[1]!.content).toBe("first memory");
   });
 
   it("labels zero-match fallback results with a true fallbackUsed flag", async () => {

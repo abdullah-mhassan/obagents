@@ -11,7 +11,7 @@
     "__dirname": "readonly",
     "__filename": "readonly"
   },
-  "ignorePatterns": ["dist", "node_modules", "tests", "coverage"],
+  "ignorePatterns": ["dist", "node_modules", "coverage"],
   "rules": {
     "no-unused-vars": "warn",
     "no-console": "off",

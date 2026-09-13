@@ -1,15 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/memory/db.js";
 import { addEpisode, findMemoryEpisodeByContent } from "../../src/memory/fts.js";
-import { AgentMemoryVault } from "../../src/memory/vault.ts";
 import { linkGraph } from "../../src/vault/link-graph.js";
-import { projectVault } from "../../src/vault/project.js";
 import { createGatewayMcpServer } from "../../src/mcp/server.js";
 import { createAgent } from "../../src/vault/agent.js";
-import { writeJsonAtomic, fs, useMemoryFileSystem, useNodeFileSystem } from "../../src/utils/fs.js";
+import { writeJsonAtomic, fs } from "../../src/utils/fs.js";
 import { resolveBinaryCommand } from "../../src/linker/mcp.js";
 import { overrideVaultRoot } from "../../src/utils/paths.js";
 import { compileAgent } from "../../src/vault/compiler.js";

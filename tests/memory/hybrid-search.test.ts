@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { openDatabase, type DatabaseType } from "../../src/memory/db.js";
-import { addEpisode, searchHistory } from "../../src/memory/fts.js";
+import { searchHistory } from "../../src/memory/fts.js";
 import { AgentMemoryVault } from "../../src/memory/vault.js";
 import {
   isHybridSearchEnabled,

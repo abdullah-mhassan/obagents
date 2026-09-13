@@ -8,6 +8,8 @@
 // `--scope`, we default to NOT injecting it (plain args — the fail-safe
 // direction).
 import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { pathResolver } from "../utils/paths.js";
 
 export interface CodexSpawnResult {
   code: Promise<number | null>;
@@ -22,7 +24,16 @@ export type CodexSpawn = (
 ) => CodexSpawnResult;
 
 function defaultSpawn(cmd: string, args: string[], opts: { cwd: string }): CodexSpawnResult {
-  const child = spawn(cmd, args, { cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
+  // Hermetic home: the Codex CLI resolves its config root (~/.codex) from
+  // the process environment, bypassing pathResolver. Pin HOME and CODEX_HOME
+  // to the resolved home (the isolated temp home under test, the real home
+  // in production) so a child can never write outside it.
+  const home = pathResolver.getHomeDir();
+  const child = spawn(cmd, args, {
+    cwd: opts.cwd,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, CODEX_HOME: join(home, ".codex") },
+  });
   const code = new Promise<number | null>((resolve, reject) => {
     child.on("error", reject);
     child.on("exit", (c) => resolve(c));

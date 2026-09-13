@@ -1,13 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
-import { useMemoryFileSystem, useNodeFileSystem, MemoryFileSystem, fs } from "../../src/utils/fs.js";
+import { useMemoryFileSystem, useNodeFileSystem, fs } from "../../src/utils/fs.js";
 import { pathResolver, overrideVaultRoot } from "../../src/utils/paths.js";
 import { installGateway, uninstallGateway, getGatewayStatus } from "../../src/linker/gateway.js";
 import { getAgentMcpConfig } from "../../src/linker/engine.js";
 import { vaultSyncEngine } from "../../src/vault/sync.js";
 import { createAgent } from "../../src/vault/agent.js";
-import { diffProject } from "../../src/linker/diff.js";
 import { createProgram } from "../../src/cli.js";
 import { __resetCodexSpawn } from "../../src/linker/codex-cli.js";
 
@@ -33,10 +32,8 @@ function spawnExited(code: number): EventEmitter {
 }
 
 describe("obagents gateway commands & global registration", () => {
-  let memFS: MemoryFileSystem;
-
   beforeEach(async () => {
-      memFS = useMemoryFileSystem();
+      useMemoryFileSystem();
       overrideVaultRoot("/virtual/vault");
       pathResolver.setHomeDir("/virtual/home");
       spawnMock.mockReset();
@@ -203,5 +200,78 @@ describe("obagents gateway commands & global registration", () => {
       ["mcp", "add", expected.name!, "--scope", "user", "--", expect.any(String), ...expected.args],
       expect.anything(),
     );
+  });
+
+  it("installGateway --dry-run mutates zero files and spawns zero processes", async () => {
+    spawnMock.mockImplementation(() => spawnExited(0) as any);
+
+    const projectDir = "/virtual/project";
+    const globalPaths = [
+      pathResolver.getCursorMcpPath(),
+      pathResolver.getClaudeCodeMcpPath(),
+      pathResolver.getCopilotMcpPath(),
+      pathResolver.getOpenCodeMcpPath(),
+      pathResolver.getAntigravityMcpPath(),
+      pathResolver.getCommandCodeMcpPath(),
+      pathResolver.getContinueMcpPath(),
+    ];
+    for (const p of globalPaths) {
+      await fs.mkdir(p.slice(0, p.lastIndexOf("/")), { recursive: true });
+      await fs.writeFile(p, `{"sentinel":"${p}"}\n`, "utf8");
+    }
+    const before = new Map<string, string>();
+    for (const p of globalPaths) before.set(p, await fs.readFile(p, "utf8"));
+
+    const { installed, errors } = await installGateway({ projectDir, dryRun: true });
+
+    expect(errors).toHaveLength(0);
+    // Intent is still reported (what WOULD be registered), including codex.
+    expect(installed).toContain("codex");
+    expect(installed).toContain("cursor");
+    // The Hard Dry-Run Guarantee: no external command, no file mutation.
+    expect(spawnMock).not.toHaveBeenCalled();
+    for (const [p, bytes] of before) {
+      expect(await fs.readFile(p, "utf8")).toBe(bytes);
+    }
+  });
+
+  it("uninstallGateway --dry-run mutates zero files and spawns zero processes", async () => {
+    spawnMock.mockImplementation(() => spawnExited(0) as any);
+
+    const projectDir = "/virtual/project";
+    const expected = getAgentMcpConfig("gateway", projectDir);
+    await installGateway({ projectDir });
+    expect(
+      JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8")).mcpServers[expected.name!],
+    ).toBeDefined();
+
+    const globalPaths = [
+      pathResolver.getCursorMcpPath(),
+      pathResolver.getClaudeCodeMcpPath(),
+      pathResolver.getCopilotMcpPath(),
+      pathResolver.getOpenCodeMcpPath(),
+      pathResolver.getAntigravityMcpPath(),
+      pathResolver.getCommandCodeMcpPath(),
+      pathResolver.getContinueMcpPath(),
+    ];
+    const before = new Map<string, string>();
+    for (const p of globalPaths) {
+      if (fs.existsSync(p)) before.set(p, await fs.readFile(p, "utf8"));
+    }
+
+    spawnMock.mockClear();
+    const { uninstalled, errors } = await uninstallGateway({ projectDir, dryRun: true });
+
+    expect(errors).toHaveLength(0);
+    expect(uninstalled).toContain("codex");
+    expect(uninstalled).toContain("cursor");
+    expect(spawnMock).not.toHaveBeenCalled();
+    // The per-project entry survives the dry run byte-identically.
+    for (const [p, bytes] of before) {
+      expect(await fs.readFile(p, "utf8")).toBe(bytes);
+    }
+    expect(
+      JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8")).mcpServers[expected.name!],
+    ).toBeDefined();
   });
 });

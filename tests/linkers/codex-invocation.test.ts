@@ -5,8 +5,7 @@ import { createMapper } from "../../src/linker/mappers/base.js";
 import { DESCRIPTORS } from "../../src/linker/mappers/declarations.js";
 import { resolveBinaryCommand } from "../../src/linker/mcp.js";
 import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
-import { projectVault, normalizeProjectPath } from "../../src/vault/project.js";
-import { useMemoryFileSystem, useNodeFileSystem, MemoryFileSystem } from "../../src/utils/fs.js";
+import { useMemoryFileSystem, useNodeFileSystem } from "../../src/utils/fs.js";
 import { logger } from "../../src/utils/logger.js";
 import type { LinkContext } from "../../src/linker/types.js";
 import { __resetCodexSpawn } from "../../src/linker/codex-cli.js";
@@ -53,10 +52,8 @@ function spawnExited(code: number): EventEmitter {
 }
 
 describe("codex mapper external invocation", () => {
-  let memFS: MemoryFileSystem;
-
   beforeEach(() => {
-    memFS = useMemoryFileSystem();
+    useMemoryFileSystem();
     spawnMock.mockReset();
     __resetCodexSpawn();
   });

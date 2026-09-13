@@ -1,7 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { adapters } from "../../src/linker/adapters/mcp.js";
-import { parseJsonc, manageMcpConfig } from "../../src/linker/mcp.js";
+import { parseJsonc, manageMcpConfig, type McpFormat } from "../../src/linker/mcp.js";
 import { useMemoryFileSystem, useNodeFileSystem, fs } from "../../src/utils/fs.js";
+import { overrideVaultRoot, pathResolver } from "../../src/utils/paths.js";
+import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 
 describe("MCP Format Adapters", () => {
   const serverName = "obagents-test-1234567890ab";
@@ -9,7 +11,7 @@ describe("MCP Format Adapters", () => {
   const args = ["serve", "test", "--project", "/app"];
 
   describe("mcpServers format (Cursor, Windsurf, Roo)", () => {
-    const adapter = adapters.mcpServers;
+    const adapter = adapters.mcpServers!;
     it("injects configuration", () => {
       const result = adapter.inject({}, serverName, command, args);
       expect(result.mcpServers[serverName]).toEqual({ command, args });
@@ -65,7 +67,7 @@ describe("MCP Format Adapters", () => {
   });
 
   describe("servers format (GitHub Copilot)", () => {
-    const adapter = adapters.servers;
+    const adapter = adapters.servers!;
     it("injects configuration", () => {
       const result = adapter.inject({}, serverName, command, args);
       expect(result.servers[serverName]).toEqual({ type: "stdio", command, args });
@@ -103,7 +105,7 @@ describe("MCP Format Adapters", () => {
   });
 
   describe("opencode format", () => {
-    const adapter = adapters.opencode;
+    const adapter = adapters.opencode!;
     it("injects configuration into named server map", () => {
       const result = adapter.inject({}, serverName, command, args);
       expect(result.mcp[serverName]).toEqual({
@@ -153,7 +155,7 @@ describe("MCP Format Adapters", () => {
   });
 
   describe("array format (Continue)", () => {
-    const adapter = adapters.array;
+    const adapter = adapters.array!;
     it("injects configuration into empty or non-array config", () => {
       const result = adapter.inject({}, serverName, command, args);
       expect(result.mcpServers).toHaveLength(1);
@@ -240,5 +242,106 @@ describe("MCP Format Adapters", () => {
         useNodeFileSystem();
       }
     });
+  });
+});
+
+describe("manageMcpConfig dry-run (Hard Dry-Run Guarantee)", () => {
+  const PROJECT = "/virtual/project";
+
+  // Every global-config writer the gateway and link paths reach, keyed by
+  // the home-resolved path each format owns.
+  function globalCases(): Array<{ format: McpFormat; configPath: () => string }> {
+    return [
+      { format: "mcpServers", configPath: () => pathResolver.getCursorMcpPath() },
+      { format: "mcpServers", configPath: () => pathResolver.getClaudeCodeMcpPath() },
+      { format: "servers", configPath: () => pathResolver.getCopilotMcpPath() },
+      { format: "opencode", configPath: () => pathResolver.getOpenCodeMcpPath() },
+      { format: "array", configPath: () => pathResolver.getContinueMcpPath() },
+      { format: "commandcode", configPath: () => pathResolver.getCommandCodeMcpPath() },
+    ];
+  }
+
+  beforeEach(() => {
+    useMemoryFileSystem();
+    overrideVaultRoot("/virtual/vault");
+    pathResolver.setHomeDir("/virtual/home");
+  });
+
+  afterEach(() => {
+    useNodeFileSystem();
+    overrideVaultRoot(null);
+    pathResolver.reset();
+  });
+
+  it("link dryRun leaves every existing global config byte-identical", async () => {
+    const before = new Map<string, string>();
+    for (const { configPath } of globalCases()) {
+      const p = configPath();
+      await fs.mkdir(p.slice(0, p.lastIndexOf("/")), { recursive: true });
+      await fs.writeFile(p, `{"sentinel":"${p}"}\n`, "utf8");
+      before.set(p, await fs.readFile(p, "utf8"));
+    }
+
+    for (const { format, configPath } of globalCases()) {
+      await manageMcpConfig({
+        agentName: "dry",
+        projectDir: PROJECT,
+        configPath: configPath(),
+        format,
+        action: "link",
+        dryRun: true,
+      });
+    }
+
+    for (const [p, bytes] of before) {
+      expect(await fs.readFile(p, "utf8")).toBe(bytes);
+    }
+  });
+
+  it("link dryRun creates no file when the global config is absent", async () => {
+    for (const { format, configPath } of globalCases()) {
+      const p = configPath();
+      expect(fs.existsSync(p)).toBe(false);
+      await manageMcpConfig({
+        agentName: "dry",
+        projectDir: PROJECT,
+        configPath: p,
+        format,
+        action: "link",
+        dryRun: true,
+      });
+      expect(fs.existsSync(p)).toBe(false);
+    }
+  });
+
+  it("unlink dryRun leaves an existing per-project entry byte-identical", async () => {
+    const before = new Map<string, string>();
+    for (const { format, configPath } of globalCases()) {
+      const p = configPath();
+      await manageMcpConfig({
+        agentName: "dry",
+        projectDir: PROJECT,
+        configPath: p,
+        format,
+        action: "link",
+      });
+      before.set(p, await fs.readFile(p, "utf8"));
+      expect(before.get(p)).toContain(getProjectMcpServerName(PROJECT));
+    }
+
+    for (const { format, configPath } of globalCases()) {
+      await manageMcpConfig({
+        agentName: "dry",
+        projectDir: PROJECT,
+        configPath: configPath(),
+        format,
+        action: "unlink",
+        dryRun: true,
+      });
+    }
+
+    for (const [p, bytes] of before) {
+      expect(await fs.readFile(p, "utf8")).toBe(bytes);
+    }
   });
 });

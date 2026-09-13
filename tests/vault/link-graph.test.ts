@@ -192,7 +192,6 @@ describe("link-graph transactions and repair", () => {
     const registryModule = await import("../../src/vault/registry.js");
     const { projectVault } = await import("../../src/vault/project.js");
     const doctor = await import("../../src/vault/doctor.js");
-    const { LinkGraphConflictError } = await import("../../src/vault/link-graph.js");
 
     await createAgent("ada");
     await vaultGraph.link("odba", ["cursor"], projectDir);

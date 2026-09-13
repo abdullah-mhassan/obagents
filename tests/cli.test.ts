@@ -23,7 +23,7 @@ async function exists(path: string): Promise<boolean> {
 
 let tmpRoot: string;
 
-function runCommand(command: Command, args: string[]): Promise<void> {
+function runCommand(command: Command, args: string[]): Promise<unknown> {
   return command.parseAsync(args, { from: "user" });
 }
 

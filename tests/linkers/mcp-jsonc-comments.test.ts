@@ -157,7 +157,7 @@ describe("JSONC comment preservation in manageMcpConfig", () => {
     expect(result).toContain("// my server list");
     expect(result).toContain("/* MCP Section */");
     expect(result).toContain('"name": "obagents-dev-agent-1234"');
-    const parsed = parseJsonc(result);
+    const parsed = parseJsonc(result) as { mcpServers: Array<Record<string, unknown>> };
     expect(parsed.mcpServers).toHaveLength(2);
     expect(parsed.mcpServers[1]).toEqual({
       name: "obagents-dev-agent-1234",
@@ -231,9 +231,9 @@ describe("JSONC comment preservation in manageMcpConfig", () => {
     });
 
     const result = await fs.readFile(configPath);
-    const parsed = parseJsonc(result);
+    const parsed = parseJsonc(result) as { mcpServers: Array<{ name: string }>; experimental: unknown };
     expect(parsed.mcpServers).toHaveLength(1);
-    expect(parsed.mcpServers[0].name).toBe("obagents-dev-agent-1234");
+    expect(parsed.mcpServers[0]!.name).toBe("obagents-dev-agent-1234");
     expect(parsed.experimental).toEqual({ enabled: true });
   });
 

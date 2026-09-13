@@ -1,10 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { join } from "node:path";
 import { useMemoryFileSystem, useNodeFileSystem, fs } from "../../src/utils/fs.js";
 import { overrideVaultRoot, getAgentMetaPath } from "../../src/utils/paths.js";
 import { createAgent } from "../../src/vault/agent.js";
 import { vaultGraph } from "../../src/vault/link-graph.js";
-import { getAgentMeta, migrateAgentMeta } from "../../src/vault/metadata.js";
+import { migrateAgentMeta } from "../../src/vault/metadata.js";
 import { vaultSyncEngine, vaultSync } from "../../src/vault/sync.js";
 
 const linkAgent = vaultSyncEngine.linkAgent.bind(vaultSyncEngine);
@@ -154,7 +153,7 @@ describe("Task 1 Sequential Remediation: Per-project target mapping & migration"
       await createAgent("fail-link-agent");
 
       // Spy/mock an adapter to throw an error
-      const adapter = targetAdapterEngine.getAdapter("generic");
+      const adapter = targetAdapterEngine.getAdapter("generic")!;
       const originalApply = adapter.apply;
       adapter.apply = async () => {
         throw new Error("Adapter disk write failed");
@@ -177,7 +176,7 @@ describe("Task 1 Sequential Remediation: Per-project target mapping & migration"
       await createAgent("fail-unlink-agent");
       await vaultSync.linkAgent("fail-unlink-agent", { targets: ["generic"], projectDir: PROJ_A });
 
-      const adapter = targetAdapterEngine.getAdapter("generic");
+      const adapter = targetAdapterEngine.getAdapter("generic")!;
       const originalRemove = adapter.remove;
       adapter.remove = async () => {
         throw new Error("Adapter cleanup failed");
@@ -202,9 +201,9 @@ describe("Task 1 Sequential Remediation: Per-project target mapping & migration"
 
       const plan = await getAgentDeletePlan("delete-fail-agent");
       expect(plan.projects).toHaveLength(1);
-      expect(plan.projects[0].targets).toEqual(["generic"]);
+      expect(plan.projects[0]!.targets).toEqual(["generic"]);
 
-      const adapter = targetAdapterEngine.getAdapter("generic");
+      const adapter = targetAdapterEngine.getAdapter("generic")!;
       const originalRemove = adapter.remove;
       adapter.remove = async () => {
         throw new Error("Target integration removal error");

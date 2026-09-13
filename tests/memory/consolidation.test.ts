@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, readFile, writeFile, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join, resolve, dirname } from "node:path";
+import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { overrideVaultRoot, getAgentDir } from "../../src/utils/paths.js";
@@ -112,15 +112,15 @@ describe("consolidateMemory through the fs seam", () => {
     const projectDir = join(tmpRoot, "proj-seam");
     await memFs.mkdir(projectDir);
     const memoryPath = getCoreFilePath("tester", "MEMORY.md", projectDir);
-    await memFs.mkdir(dirname(memoryPath), { recursive: true });
-    await memFs.writeFile(memoryPath, LONG_MEMORY, "utf8");
+    await memFs.mkdir(dirname(memoryPath));
+    await memFs.writeFile(memoryPath, LONG_MEMORY);
 
     const seamDb = openDatabase({ agentName: "tester", inMemory: true });
     try {
       const result = await consolidateMemory("tester", "seam summary", { projectDir, db: seamDb });
       expect(result.episodeId).toBeGreaterThan(0);
       // The write is visible through the seam (and only through the seam).
-      expect(await memFs.readFile(memoryPath, "utf8")).toBe("seam summary\n");
+      expect(await memFs.readFile(memoryPath)).toBe("seam summary\n");
       expect(memFs.files.has(memoryPath)).toBe(true);
     } finally {
       seamDb.close();
@@ -158,7 +158,7 @@ describe("consolidateMemory", () => {
     await mkdir(dirname(memoryPath), { recursive: true });
     await writeFile(memoryPath, LONG_MEMORY, "utf8");
 
-    const outcome = await consolidateMemory("tester", "Consolidated project memory.", { db, projectDir });
+    await consolidateMemory("tester", "Consolidated project memory.", { db, projectDir });
 
     const after = await readFile(memoryPath, "utf8");
     expect(after.trim()).toBe("Consolidated project memory.");

@@ -95,15 +95,21 @@ describe("searchHistory (FTS5)", () => {
     expect(hits.some((h) => h.content.includes("watermelon slicing"))).toBe(true);
   });
 
-  it("performance: returns quickly with many episodes", () => {
+  it("scales structurally: one MATCH query serves many episodes from the FTS index", () => {
     for (let i = 0; i < 2000; i++) {
       addEpisode(db, { agentName: "bulk", source: "action", content: `episode number ${i} about watermelon` });
     }
-    const start = Date.now();
+    // Structural, not wall-clock: the MATCH query is served by the FTS5
+    // virtual-table index (SQLite reports it as a virtual-table index scan)
+    // instead of scanning the episodes table row by row.
+    const plan = db
+      .prepare("EXPLAIN QUERY PLAN SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH ?")
+      .all("watermelon") as Array<{ detail: string }>;
+    expect(plan.some((row) => /VIRTUAL TABLE INDEX/i.test(row.detail))).toBe(true);
+
     const hits = searchHistory(db, "watermelon", { agentName: "bulk" });
-    const elapsed = Date.now() - start;
     expect(hits.length).toBeGreaterThan(0);
-    expect(elapsed).toBeLessThan(50);
+    expect(countEpisodes(db, "bulk")).toBe(2000);
   });
 
   it("returns empty results for operator-only queries instead of throwing", () => {

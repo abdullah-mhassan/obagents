@@ -80,7 +80,7 @@ describe("VaultSync: agent-scoped blocks in a passive target", () => {
   });
 
   it("migrates a legacy agent=\"hive\" block to the linking agent and removes it on unlink", async () => {
-    await memFS.writeFile(AGENT_MD, `${LEGACY_HIVE_BLOCK}\n`, "utf8");
+    await memFS.writeFile(AGENT_MD, `${LEGACY_HIVE_BLOCK}\n`);
 
     await linkAgent("alpha", { targets: ["generic"], projectDir: PROJECT });
 
@@ -95,7 +95,7 @@ describe("VaultSync: agent-scoped blocks in a passive target", () => {
 
   it("leaves a legacy block untouched when another agent's block coexists and that agent is unlinked", async () => {
     const betaBlock = buildBlock("beta owned content", "beta");
-    await memFS.writeFile(AGENT_MD, `${LEGACY_HIVE_BLOCK}\n\n${betaBlock}\n`, "utf8");
+    await memFS.writeFile(AGENT_MD, `${LEGACY_HIVE_BLOCK}\n\n${betaBlock}\n`);
 
     await unlinkAgent("beta", { targets: ["generic"], projectDir: PROJECT });
 

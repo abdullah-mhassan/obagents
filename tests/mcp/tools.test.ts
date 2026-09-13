@@ -1,10 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, readFile, writeFile, mkdir, access, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { overrideVaultRoot, getAgentDir } from "../../src/utils/paths.js";
-import { getCoreFilePath, getProjectHash } from "../../src/vault/project.js";
+import { getCoreFilePath } from "../../src/vault/project.js";
 import { vaultGraph } from "../../src/vault/link-graph.js";
 import { createAgent, agentExists } from "../../src/vault/agent.js";
 import { openDatabase, type DatabaseType } from "../../src/memory/db.js";

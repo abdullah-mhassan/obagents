@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, symlinkSync, lstatSync } from "node:fs";
-import * as nodeFsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fs, useNodeFileSystem } from "../../src/utils/fs.js";

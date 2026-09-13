@@ -23,13 +23,16 @@ mkdirSync(project2, { recursive: true });
 overrideVaultRoot(vault);
 
 interface CallResult {
-  content: { type: string; text: string }[];
+  content: { type: string; text?: string }[];
   isError?: boolean;
 }
 
-function parse(res: CallResult): any {
-  if (res.isError) throw new Error("tool error: " + JSON.stringify(res.content));
-  return JSON.parse(res.content[0].text);
+function parse(res: unknown): any {
+  const r = res as CallResult;
+  if (r.isError) throw new Error("tool error: " + JSON.stringify(r.content));
+  const text = r.content[0]?.text;
+  if (typeof text !== "string") throw new Error("tool result has no text content");
+  return JSON.parse(text);
 }
 
 function memoryContains(dbPathAgent: string, content: string): boolean {
@@ -150,7 +153,7 @@ describe("MCP Hive gateway day-in-life (in-process client)", () => {
       const desc = link!.description as string;
       const match = desc.match(/Valid targets: \[([^\]]+)\]\./);
       expect(match, "description lists valid targets").not.toBeNull();
-      const advertised = match![1].split(",").map((s) => s.trim());
+      const advertised = match![1]!.split(",").map((s) => s.trim());
       expect(advertised.sort()).toEqual([...CORE_TARGETS].sort());
     });
   });

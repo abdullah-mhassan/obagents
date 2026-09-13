@@ -40,7 +40,7 @@ describe("CLI Commands: link and unlink (In-Memory)", () => {
     });
 
     expect(outcome.results).toHaveLength(1);
-    expect(outcome.results[0].key).toBe("cursor");
+    expect(outcome.results[0]!.key).toBe("cursor");
     
     const cursorFile = join(projectDir, ".cursor/rules/obagents.mdc");
     expect(memFS.existsSync(cursorFile)).toBe(true);
@@ -62,6 +62,37 @@ describe("CLI Commands: link and unlink (In-Memory)", () => {
 
     const hash = projectVault.getProjectHash(projectDir);
     expect(memFS.existsSync(join(getAgentDir("dev-agent"), "projects", hash))).toBe(false);
+  });
+
+  it("dry-run link writes zero files: project artifact and global MCP config alike", async () => {
+    const { pathResolver } = await import("../../src/utils/paths.js");
+    await linkAgent("dev-agent", { targets: ["cursor"], dryRun: true, projectDir });
+
+    expect(memFS.existsSync(join(projectDir, ".cursor/rules/obagents.mdc"))).toBe(false);
+    expect(memFS.existsSync(pathResolver.getCursorMcpPath())).toBe(false);
+  });
+
+  it("unlink --dry-run leaves linked files and the link graph untouched", async () => {
+    await linkAgent("dev-agent", { targets: ["cursor", "generic"], dryRun: false, projectDir });
+
+    const cursorFile = join(projectDir, ".cursor/rules/obagents.mdc");
+    const agentMd = join(projectDir, "AGENT.md");
+    const cursorBytes = await memFS.readFile(cursorFile);
+    const mdBytes = await memFS.readFile(agentMd);
+
+    const outcome = await unlinkAgent("dev-agent", {
+      targets: ["cursor", "generic"],
+      dryRun: true,
+      projectDir,
+    });
+
+    expect(outcome.results).toHaveLength(2);
+    // The Hard Dry-Run Guarantee: bytes and graph survive the dry run.
+    expect(await memFS.readFile(cursorFile)).toBe(cursorBytes);
+    expect(await memFS.readFile(agentMd)).toBe(mdBytes);
+    expect(await vaultSyncEngine.getTargetsForAgent("dev-agent", projectDir)).toEqual(
+      expect.arrayContaining(["cursor", "generic"]),
+    );
   });
 
   it("successfully unlinks agent from Cursor in-memory", async () => {

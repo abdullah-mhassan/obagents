@@ -1,4 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { manageMcpConfig, parseJsonc } from "../../src/linker/mcp.js";
 import { diffProject, fixDrift } from "../../src/linker/diff.js";
 import { useMemoryFileSystem, useNodeFileSystem, fs } from "../../src/utils/fs.js";
@@ -6,8 +10,28 @@ import { createAgent } from "../../src/vault/agent.js";
 import { overrideVaultRoot, pathResolver } from "../../src/utils/paths.js";
 import { vaultSyncEngine } from "../../src/vault/sync.js";
 import { installGateway } from "../../src/linker/gateway.js";
+import { __resetCodexSpawn, runCodexCapture } from "../../src/linker/codex-cli.js";
 import { getProjectMcpServerName } from "../../src/linker/mcp-naming.js";
 import { logger } from "../../src/utils/logger.js";
+
+vi.mock("node:child_process", () => ({
+  spawn: vi.fn(),
+}));
+
+const spawnMock = vi.mocked(spawn);
+
+function spawnExited(code: number): EventEmitter {
+  const child = new EventEmitter();
+  // Advertise `--scope` so the codex scope probe reports supported.
+  (child as any).stdout = {
+    [Symbol.asyncIterator]: async function* () {
+      yield Buffer.from("--scope <scope>  the scope to register the server under\n");
+    },
+  };
+  (child as any).stderr = null;
+  queueMicrotask(() => child.emit("exit", code));
+  return child;
+}
 
 describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
   const PROJECT = "/virtual/project";
@@ -16,6 +40,11 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     useMemoryFileSystem();
     overrideVaultRoot("/virtual/vault");
     pathResolver.setHomeDir("/virtual/home");
+    // Never reach the real `codex` binary: installGateway exercises the
+    // codex branch, which must stay a mocked spawn (V9).
+    spawnMock.mockReset();
+    spawnMock.mockImplementation(() => spawnExited(0) as any);
+    __resetCodexSpawn();
     await createAgent("swe");
   });
 
@@ -275,5 +304,43 @@ describe("MCP Auto-Migration of Stale Per-Agent Entries", () => {
     expect(warningSpy).toHaveBeenCalledWith(
       expect.stringMatching(/Legacy MCP entry "obagents" detected/),
     );
+  });
+});
+
+describe("codex spawn hermeticity (canary-HOME)", () => {
+  beforeEach(async () => {
+    useMemoryFileSystem();
+    overrideVaultRoot("/virtual/vault");
+    pathResolver.setHomeDir("/virtual/home");
+    spawnMock.mockReset();
+    spawnMock.mockImplementation(() => spawnExited(0) as any);
+    __resetCodexSpawn();
+    await createAgent("swe");
+  });
+
+  afterEach(() => {
+    useNodeFileSystem();
+    overrideVaultRoot(null);
+    pathResolver.reset();
+    vi.restoreAllMocks();
+  });
+
+  it("never hands the child the real HOME: HOME/CODEX_HOME track the resolved home", async () => {
+    const realHome = homedir();
+    const isolated = pathResolver.getHomeDir();
+    // The suite runs under an isolated home, never the operator's own.
+    expect(isolated).not.toBe(realHome);
+
+    await runCodexCapture(["mcp", "get", "obagents-canary"], "/virtual/project");
+
+    expect(spawnMock).toHaveBeenCalled();
+    for (const call of spawnMock.mock.calls) {
+      const opts = call[2] as { env?: Record<string, string | undefined> };
+      // A regression to inherited process.env fails here: the child would
+      // resolve ~/.codex under the real home and write a live registration.
+      expect(opts.env?.HOME).toBe(isolated);
+      expect(opts.env?.HOME).not.toBe(realHome);
+      expect(opts.env?.CODEX_HOME).toBe(join(isolated, ".codex"));
+    }
   });
 });

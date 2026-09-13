@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { overrideVaultRoot, getVaultRoot, getAgentDir, pathResolver } from "../src/utils/paths.js";
+import { overrideVaultRoot, getVaultRoot, pathResolver } from "../src/utils/paths.js";
 import { getProjectHash, findProjectRoot, getCoreFilePath, ensureProjectMemoryExists } from "../src/vault/project.js";
 
 describe("paths utility", () => {
@@ -205,7 +205,7 @@ describe("paths utility", () => {
       // Wait a bit to ensure a potential new timestamp would be different
       await new Promise((r) => setTimeout(r, 10));
 
-      const memoryPath2 = await ensureProjectMemoryExists(agentName, projectDir);
+      await ensureProjectMemoryExists(agentName, projectDir);
       const secondJson = JSON.parse(readFileSync(projectJsonPath, "utf8"));
       expect(secondJson.linkedAt).toBe(firstTimestamp);
     });

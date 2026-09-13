@@ -6,7 +6,7 @@ import { overrideVaultRoot } from "../../src/utils/paths.js";
 import { createAgent } from "../../src/vault/agent.js";
 import { openDatabase, getDbPath } from "../../src/memory/db.js";
 import { addEpisode } from "../../src/memory/fts.js";
-import { createMemoryCommand } from "../../src/commands/memory.ts";
+import { createMemoryCommand } from "../../src/commands/memory.js";
 import { rebuildJsonlFromDb } from "../../src/memory/rebuild.js";
 import { getJsonlPath } from "../../src/memory/jsonl.js";
 

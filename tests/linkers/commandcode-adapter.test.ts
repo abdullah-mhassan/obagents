@@ -28,7 +28,7 @@ describe("commandcodeAdapter", () => {
         other: { transport: "http", url: "https://example.com" },
       },
     };
-    commandcodeAdapter.retract(config, "obagents");
+    commandcodeAdapter.retract(config, "obagents", "test");
     expect(config.mcpServers).toEqual({
       other: { transport: "http", url: "https://example.com" },
     });

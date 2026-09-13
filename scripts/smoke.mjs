@@ -1,23 +1,33 @@
 // End-to-end smoke test for the built OB Agents CLI.
 // Runs against an isolated vault: $OBAGENTS_VAULT_DIR if set, otherwise a
-// disposable temp dir. Only when explicitly pointed at the real ~/.obagents
-// does it back up / restore that vault.
+// disposable temp dir. A vault resolving to the real ~/.obagents is refused
+// outright — the run never deletes a vault it did not create.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, cpSync, writeFileSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(repoRoot, "dist", "cli.js");
 const realVaultRoot = join(homedir(), ".obagents");
 const envVault = process.env.OBAGENTS_VAULT_DIR;
-// Only a vault resolving to the real ~/.obagents needs backup/restore; an
-// unset var or any other path is a disposable temp vault.
+// A vault resolving to the real ~/.obagents is refused outright (R10): the
+// smoke run must never delete a vault it did not create, so there is no
+// backup/restore path and nothing to validate — it exits before touching disk.
 const isRealVault = !!envVault && resolve(envVault) === resolve(realVaultRoot);
+if (isRealVault) {
+  console.error(
+    `smoke: refusing to run against the real vault ${realVaultRoot} ` +
+      `(OBAGENTS_VAULT_DIR points at it). Unset OBAGENTS_VAULT_DIR or point it at a throwaway directory.`,
+  );
+  process.exit(1);
+}
+// Only a vault path this run created (the default temp dir) is removed
+// afterwards; a caller-supplied OBAGENTS_VAULT_DIR is left alone.
+const ownsVault = !envVault;
 const vaultRoot = envVault ? resolve(envVault) : join(tmpdir(), `smoke-vault-${Date.now()}`);
 const stamp = `smoke-${Date.now()}`;
-const rawBackup = join(tmpdir(), `obagents-backup-${stamp}`);
 const rawTemplateDir = join(tmpdir(), `smoke-template-${stamp}`);
 const rawProjectDir = join(tmpdir(), `smoke-project-${stamp}`);
 // Fake $HOME for every spawned CLI: PathResolver reads os.homedir(), which
@@ -25,9 +35,38 @@ const rawProjectDir = join(tmpdir(), `smoke-project-${stamp}`);
 // ~/.cursor/mcp.json, claude's ~/.claude.json, …) out of the real home dir.
 // The vault stays controlled by OBAGENTS_VAULT_DIR above.
 const smokeHome = join(tmpdir(), `smoke-home-${stamp}`);
-let backup = rawBackup;
 let templateDir = rawTemplateDir;
 let projectDir = rawProjectDir;
+
+// Removal is restricted to directories this run created under the OS temp
+// dir: a stray OBAGENTS_VAULT_DIR or signal-time path can never widen into a
+// foreign delete.
+const tmpRoot = resolve(tmpdir()) + sep;
+function safeRm(dir) {
+  if (!dir) return;
+  const resolved = resolve(dir);
+  if (!resolved.startsWith(tmpRoot)) {
+    console.error(`smoke: refusing to remove non-temp path ${resolved}`);
+    return;
+  }
+  rmSync(resolved, { recursive: true, force: true });
+}
+
+function removeThrowawayDirs() {
+  for (const d of [templateDir, projectDir, smokeHome]) safeRm(d);
+  // The default vault is a throwaway this run created; a caller-supplied
+  // vault is foreign and is always left alone.
+  if (ownsVault) safeRm(vaultRoot);
+}
+
+// A signal mid-run must not leave throwaway fixtures behind. The real vault
+// is never touched (refused above), so there is nothing to restore here.
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    removeThrowawayDirs();
+    process.exit(128 + (signal === "SIGINT" ? 2 : 15));
+  });
+}
 
 let failures = 0;
 const ok = (label) => console.log(`  ✓ ${label}`);
@@ -54,18 +93,8 @@ try {
     throw new Error("dist/cli.js not found — run `pnpm build` first.");
   }
 
-  // --- back up real vault (only when explicitly targeting it) ---
-  if (isRealVault) {
-    if (existsSync(vaultRoot)) {
-      cpSync(vaultRoot, backup, { recursive: true });
-      console.log(`  backed up ~/.obagents -> ${backup}`);
-    } else {
-      console.log("  no existing vault to back up");
-    }
-    rmSync(vaultRoot, { recursive: true, force: true });
-  } else {
-    mkdirSync(vaultRoot, { recursive: true });
-  }
+  // --- vault setup: only throwaway locations are ever created ---
+  mkdirSync(vaultRoot, { recursive: true });
   mkdirSync(smokeHome, { recursive: true });
 
   // --- fixtures ---
@@ -126,16 +155,7 @@ try {
 } catch (err) {
   fail("smoke run aborted", err);
 } finally {
-  // --- restore real vault (only when it was backed up) ---
-  if (isRealVault) {
-    rmSync(vaultRoot, { recursive: true, force: true });
-    if (existsSync(backup)) {
-      cpSync(backup, vaultRoot, { recursive: true });
-      rmSync(backup, { recursive: true, force: true });
-      console.log("  restored ~/.obagents");
-    }
-  }
-  for (const d of [templateDir, projectDir, smokeHome]) rmSync(d, { recursive: true, force: true });
+  removeThrowawayDirs();
 }
 
 console.log(`\nSMOKE TEST ${failures === 0 ? "PASSED" : `FAILED (${failures})`}\n`);

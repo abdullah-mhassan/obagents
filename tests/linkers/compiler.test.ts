@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, readFile, access, writeFile, mkdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { createAgent } from "../../src/vault/agent.js";
@@ -257,6 +256,9 @@ function createFakeContext(agentName: string, pDir: string, compiledContent: str
     projectDir: pDir,
     targets: [],
     async getRosterContent() {
+      return compiledContent;
+    },
+    async getPassiveContent() {
       return compiledContent;
     },
     async getAgentMcpConfig() {

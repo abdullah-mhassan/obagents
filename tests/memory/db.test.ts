@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "../../src/memory/db.js";
-import { executeSchema, hasFts5Support } from "../../src/memory/schema.js";
+import { hasFts5Support } from "../../src/memory/schema.js";
 import { normalizeProjectPath } from "../../src/vault/project.js";
 import type { Episode } from "../../src/memory/schema.js";
 
