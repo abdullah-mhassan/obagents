@@ -119,6 +119,10 @@ export async function recordMemoryEntry(
       source: "memory",
       content: summary,
       tags,
+      // Ticket 02: thread the encode-site values so the typed-scope columns
+      // dual-write from the same type/scope the legacy tag was built with.
+      entryType: type,
+      project: scopedProject,
       supersedes: opts.supersedes ?? null,
       userId,
       runId,

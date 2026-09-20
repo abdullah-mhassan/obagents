@@ -11,7 +11,22 @@ import { GLOBAL_PROJECT_TAG } from "../utils/constants.js";
 // One-way dependency (memory → vault): vault/project.ts imports only utils, so
 // this edge cannot close a cycle. It lets the tag layer share the exact
 // normalization the project-hash layer already uses instead of duplicating it.
-import { normalizeProjectPath } from "../vault/project.js";
+import { getProjectHash, normalizeProjectPath } from "../vault/project.js";
+
+/**
+ * Concrete project hash for Global Scope rows (Ticket 02). The sentinel
+ * string itself — it can never collide with 12-hex project hashes, so
+ * "global" and "not yet migrated" (NULL) never collide.
+ */
+export const GLOBAL_PROJECT_HASH = "__global__";
+
+/**
+ * Memoized scope normalization (Ticket 02). Keyed on the raw input string so
+ * repeated queries with identical scopes stop re-issuing realpath syscalls;
+ * the cache maps each raw spelling to its canonical form, so identical inputs
+ * are guaranteed identical outputs.
+ */
+const scopeCache = new Map<string, string>();
 
 /**
  * Canonical Project identity for episode tags and scope matches.
@@ -25,8 +40,12 @@ import { normalizeProjectPath } from "../vault/project.js";
  * instead of splitting into look-alike but disjoint ones.
  */
 export function normalizeScope(project: string): string {
-  if (project === GLOBAL_PROJECT_TAG) return project;
-  return normalizeProjectPath(project);
+  const cached = scopeCache.get(project);
+  if (cached !== undefined) return cached;
+  const normalized =
+    project === GLOBAL_PROJECT_TAG ? project : normalizeProjectPath(project);
+  scopeCache.set(project, normalized);
+  return normalized;
 }
 
 /**
@@ -44,6 +63,40 @@ export function encodeProjectTag(type: string, project: string): string {
   // Normalize at the single write-side choke point so a scope recorded under
   // any spelling of a directory matches reads done under any other.
   return [type, normalizeScope(project)].join(",");
+}
+
+/**
+ * Decoded form of the compound `"<type>,<scope>"` tag. The single shared
+ * decode path for the addEpisode fallback, the ticket-03 backfill, and
+ * rebuild-from-mirror, so restored rows come back migrated identically.
+ */
+export interface DecodedProjectTag {
+  type: string | null;
+  scope: string | null;
+}
+
+/**
+ * Split a compound tag on the FIRST comma only — scopes may themselves
+ * contain commas (`/data/a,b`), so the entire post-first-comma remainder is
+ * one scope candidate. NULL/empty tags decode to nulls; a comma-less tag
+ * carries a bare type with no scope.
+ */
+export function decodeProjectTag(tags: string | null): DecodedProjectTag {
+  if (tags == null || tags === "") return { type: null, scope: null };
+  const firstComma = tags.indexOf(",");
+  if (firstComma === -1) return { type: tags, scope: null };
+  return { type: tags.slice(0, firstComma), scope: tags.slice(firstComma + 1) };
+}
+
+/**
+ * Derive the project-hash column value for a scope: the Global Scope sentinel
+ * hash for `__global__`, otherwise the project-hash of the normalized scope
+ * (same normalization as the tag encode, so columns and tags always agree).
+ */
+export function projectHashForScope(scope: string): string {
+  const normalized = normalizeScope(scope);
+  if (normalized === GLOBAL_PROJECT_TAG) return GLOBAL_PROJECT_HASH;
+  return getProjectHash(normalized);
 }
 
 /**

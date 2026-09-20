@@ -198,7 +198,7 @@ describe("v3 Project Tag canonicalization migration", () => {
       // revision; we then roll user_version back to simulate a database last
       // touched before the canonicalization revision existed.
       const fresh = openDatabase({ agentName: "test", path: dbPath });
-      expect(fresh.pragma("user_version", { simple: true })).toBe(5);
+      expect(fresh.pragma("user_version", { simple: true })).toBe(6);
 
       const realProj = join(tmpDir, "OldProj");
       mkdirSync(realProj, { recursive: true });
@@ -241,7 +241,7 @@ describe("v3 Project Tag canonicalization migration", () => {
 
       const migrated = openDatabase({ agentName: "test", path: dbPath });
       try {
-        expect(migrated.pragma("user_version", { simple: true })).toBe(5);
+        expect(migrated.pragma("user_version", { simple: true })).toBe(6);
         const readTags = () =>
           (migrated.prepare("SELECT tags FROM episodes ORDER BY id").all() as { tags: string }[]).map(
             (r) => r.tags,
@@ -265,7 +265,7 @@ describe("v3 Project Tag canonicalization migration", () => {
       // is a fixed point of normalization anyway.
       const again = openDatabase({ agentName: "test", path: dbPath });
       try {
-        expect(again.pragma("user_version", { simple: true })).toBe(5);
+        expect(again.pragma("user_version", { simple: true })).toBe(6);
         expect(
           (again.prepare("SELECT tags FROM episodes ORDER BY id").all() as { tags: string }[]).map(
             (r) => r.tags,
@@ -311,7 +311,7 @@ describe("v3 Project Tag canonicalization migration", () => {
     const dbPath = join(tmpDir, "comma.db");
     try {
       const fresh = openDatabase({ agentName: "test", path: dbPath });
-      expect(fresh.pragma("user_version", { simple: true })).toBe(5);
+      expect(fresh.pragma("user_version", { simple: true })).toBe(6);
 
       // Minimal shape: a type segment plus an absolute path scope that itself
       // contains a comma. Only the FIRST comma is structural.
@@ -325,7 +325,7 @@ describe("v3 Project Tag canonicalization migration", () => {
 
       const migrated = openDatabase({ agentName: "test", path: dbPath });
       try {
-        expect(migrated.pragma("user_version", { simple: true })).toBe(5);
+        expect(migrated.pragma("user_version", { simple: true })).toBe(6);
         const readTags = () =>
           (migrated.prepare("SELECT tags FROM episodes ORDER BY id").all() as { tags: string }[]).map(
             (r) => r.tags,
@@ -340,7 +340,7 @@ describe("v3 Project Tag canonicalization migration", () => {
       // Fixed point: a second migration pass changes nothing either.
       const again = openDatabase({ agentName: "test", path: dbPath });
       try {
-        expect(again.pragma("user_version", { simple: true })).toBe(5);
+        expect(again.pragma("user_version", { simple: true })).toBe(6);
         expect(
           (again.prepare("SELECT tags FROM episodes ORDER BY id").all() as { tags: string }[]).map(
             (r) => r.tags,

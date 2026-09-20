@@ -1,6 +1,6 @@
 import type { DatabaseType } from "./db.js";
 import type { Episode, MirroredInProse } from "./schema.js";
-import { projectMatchClause, toScope } from "./project-tag.js";
+import { decodeProjectTag, projectHashForScope, projectMatchClause, toScope } from "./project-tag.js";
 import {
   normalizeMetadata,
   normalizeRunId,
@@ -38,6 +38,16 @@ export interface AddEpisodeInput {
   /** Optional freeform metadata (stored as TEXT, JSON when object). */
   metadata?: string | Record<string, unknown> | null;
   /**
+   * Typed scope fast path (Ticket 02): explicit entry type and project scope,
+   * threaded from recordMemoryEntry's encode site so the new columns and the
+   * legacy tag are derived from the same values. Either may be omitted, in
+   * which case the compound `tags` string is decoded instead (first-comma
+   * split), so direct tags-only callers still get populated columns.
+   */
+  entryType?: string | null;
+  /** Explicit project scope; null/undefined falls back to decoding `tags`. */
+  project?: string | null;
+  /**
    * Internal (Deep Writer only): when true, defer the JSONL mirror so the
    * caller can set the final mirrored flag first and mirror once with the
    * correct row (avoids a stale NULL line). Used by recordMemoryEntry.
@@ -65,9 +75,17 @@ export function addEpisode(db: DatabaseType, input: AddEpisodeInput): Episode {
   // Direct inserts always land as unknown (NULL); only the Deep Writer sets
   // 0/1 via setEpisodeMirrored after the MEMORY.md mirror attempt.
   const mirrored: MirroredInProse = null;
+  // Typed-scope dual-write (Ticket 02): the legacy `tags` compound is kept
+  // permanently as the interchange shape, and the new columns are populated
+  // from the same encode site — explicit entryType/project first, falling
+  // back to decoding the tags string so tags-only callers stay populated.
+  const decoded = decodeProjectTag(tags);
+  const entryType = input.entryType ?? decoded.type;
+  const scope = input.project ?? decoded.scope;
+  const projectHash = scope == null ? null : projectHashForScope(scope);
   const info = db
     .prepare(
-      "INSERT INTO episodes (agent_name, source, content, tags, supersedes, user_id, run_id, metadata, mirrored_in_prose) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO episodes (agent_name, source, content, tags, supersedes, user_id, run_id, metadata, mirrored_in_prose, entry_type, project_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .run(
       input.agentName,
@@ -79,6 +97,8 @@ export function addEpisode(db: DatabaseType, input: AddEpisodeInput): Episode {
       runId,
       metadata,
       mirrored,
+      entryType,
+      projectHash,
     ) as {
     lastInsertRowid: number;
   };

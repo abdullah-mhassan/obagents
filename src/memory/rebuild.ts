@@ -13,6 +13,8 @@ export interface RebuildJsonlOptions {
 export interface RebuildDbOptions {
   dbPath?: string;
   inMemory?: boolean;
+  /** Explicit consent to discard live Episodes newer than the mirror. */
+  force?: boolean;
 }
 
 /**
@@ -52,12 +54,16 @@ export async function rebuildJsonlFromDb(
  * Re-creates SQLite DB from `episodes.jsonl`. The mirror is best-effort, so a
  * rebuild only restores what the mirror holds — when the existing DB contains
  * newer episodes than the JSONL (i.e. the mirror lagged or dropped appends),
- * warn loudly instead of silently discarding data.
+ * fail loud instead of silently discarding data unless `force` is set.
  *
  * Recovery guarantee (honest form): this restores the Episodes the mirror
  * holds, with their archival links intact. It cannot recover pruned history —
  * pruning rewrites the mirror from the DB, so pruned Episodes are gone from
  * both stores. Use it for crash/corruption recovery, not as an archive.
+ *
+ * Malformed mirror lines are never silently skipped: they are quarantined to
+ * `<mirror>.quarantine` next to the mirror and reported via a warning log.
+ * The numeric return stays the count of restored Episodes.
  */
 export function rebuildDbFromJsonl(
   agentName: string,
@@ -65,6 +71,7 @@ export function rebuildDbFromJsonl(
 ): number {
   const jsonlPath = getJsonlPath(agentName);
   const episodes: Episode[] = [];
+  const quarantined: string[] = [];
 
   if (existsSync(jsonlPath)) {
     const fileContent = readFileSync(jsonlPath, "utf8");
@@ -74,20 +81,36 @@ export function rebuildDbFromJsonl(
         const parsed = JSON.parse(line) as Episode;
         if (parsed && typeof parsed.id === "number") {
           episodes.push(parsed);
+        } else {
+          quarantined.push(line);
         }
       } catch {
-        // Skip malformed lines
+        quarantined.push(line);
       }
     }
+  }
+
+  if (quarantined.length > 0) {
+    const sidecar = `${jsonlPath}.quarantine`;
+    try {
+      mkdirSync(dirname(sidecar), { recursive: true });
+      writeFileSync(sidecar, quarantined.join("\n") + "\n", "utf8");
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      logger.warning(`rebuild-db: failed to write quarantine sidecar for agent "${agentName}": ${msg}`);
+    }
+    logger.warning(
+      `rebuild-db: quarantined ${quarantined.length} malformed line(s) to ${sidecar}; restored ${episodes.length} episode(s).`,
+    );
   }
 
   const dbPath = options.dbPath ?? (options.inMemory ? ":memory:" : getDbPath(agentName));
 
   // Parity guard: if the live DB has newer rows than the mirror, restoring
-  // from JSONL would drop them. Warn before the destructive rebuild. The
-  // check only inspects the live store, so it opens read-only: a verification
-  // pass must never write (WAL sidecars, schema/migration side effects) to
-  // the database it is merely reading.
+  // from JSONL would drop them. Fail loud unless `force` explicitly consents
+  // to the destruction. The check only inspects the live store, so it opens
+  // read-only: a verification pass must never write (WAL sidecars,
+  // schema/migration side effects) to the database it is merely reading.
   if (!options.inMemory && existsSync(dbPath)) {
     const live = openDatabase({ agentName, path: dbPath, inMemory: false, readonly: true });
     try {
@@ -96,9 +119,15 @@ export function rebuildDbFromJsonl(
         .get() as { m: number | null };
       const maxMirror = episodes.reduce((max, ep) => Math.max(max, ep.id), 0);
       if (maxLive.m !== null && maxLive.m > maxMirror) {
+        if (!options.force) {
+          throw new Error(
+            `rebuild-db: episodes.jsonl is behind state.db (max id ${maxMirror} vs ${maxLive.m}). ` +
+              `Refusing to destroy the newer Episodes. Run "obagents memory rebuild-jsonl ${agentName}" first if the DB is the source of truth, or pass --force to discard them.`,
+          );
+        }
         logger.warning(
           `rebuild-db: episodes.jsonl is behind state.db (max id ${maxMirror} vs ${maxLive.m}). ` +
-            `Episodes newer than the mirror will be lost. Run "obagents memory rebuild-jsonl ${agentName}" first if the DB is the source of truth.`,
+            `--force set: Episodes newer than the mirror will be lost.`,
         );
       }
     } finally {

@@ -288,7 +288,7 @@ describe("Ticket 01: user and run scoped Episodes", () => {
 
       const migrated = openDatabase({ agentName: agent, path: legacyPath });
       try {
-        expect(migrated.pragma("user_version", { simple: true })).toBe(5);
+        expect(migrated.pragma("user_version", { simple: true })).toBe(6);
         const cols = migrated.prepare("PRAGMA table_info(episodes)").all() as { name: string }[];
         expect(cols.some((c) => c.name === "user_id")).toBe(true);
         expect(cols.some((c) => c.name === "run_id")).toBe(true);

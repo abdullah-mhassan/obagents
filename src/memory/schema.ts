@@ -26,6 +26,16 @@ export interface Episode {
   metadata: string | null;
   /** See MirroredInProse: 1=mirrored, 0=unmirrored, NULL=unknown pre-v5. */
   mirrored_in_prose: MirroredInProse;
+  /**
+   * Typed scope (Ticket 02): NULL means unbackfilled (third state, distinct
+   * from Global Scope). Always written beside the legacy `tags` compound.
+   */
+  entry_type: string | null;
+  /**
+   * Project hash (Ticket 02): NULL means unbackfilled; Global Scope rows
+   * carry the concrete `__global__` sentinel hash, never NULL.
+   */
+  project_hash: string | null;
   created_at: string;
 }
 
@@ -66,7 +76,8 @@ CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
   VALUES('delete', old.id, old.agent_name, old.content, old.tags);
 END;
 
-CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON episodes BEGIN
+DROP TRIGGER IF EXISTS episodes_au;
+CREATE TRIGGER episodes_au AFTER UPDATE OF content, tags, agent_name ON episodes BEGIN
   INSERT INTO episodes_fts(episodes_fts, rowid, agent_name, content, tags)
   VALUES('delete', old.id, old.agent_name, old.content, old.tags);
   INSERT INTO episodes_fts(rowid, agent_name, content, tags)
@@ -76,6 +87,14 @@ END;
 
 import type { Database as DatabaseType } from "better-sqlite3";
 import { normalizeScope } from "./project-tag.js";
+
+/**
+ * Backfill bookkeeping keys (Ticket 02 seeds, Ticket 03 consumes) in the
+ * `memory_meta` table: a resumable ordered-by-id cursor plus a completion
+ * flag, so large Vaults can migrate across restarts.
+ */
+export const TYPED_SCOPE_BACKFILL_CURSOR_KEY = "typed_scope_backfill_cursor";
+export const TYPED_SCOPE_BACKFILL_COMPLETE_KEY = "typed_scope_backfill_complete";
 
 /**
  * Version-gated migrations. `user_version` records the schema revision so
@@ -164,6 +183,31 @@ const MIGRATIONS: Array<(db: DatabaseType) => void> = [
       db.exec("ALTER TABLE episodes ADD COLUMN mirrored_in_prose INTEGER");
     }
   },
+  (db) => {
+    // v6 (Ticket 02): nullable entry_type + project_hash typed-scope columns
+    // (expand-contract, DDL only, O(1)). NULL means unbackfilled — a third
+    // state that never takes a default — while Global Scope rows carry the
+    // concrete `__global__` sentinel hash, so "global" and "not yet migrated"
+    // never collide. Legacy rows stay NULL for the ticket-03 chunked
+    // backfill; old INSERT shapes without the new columns keep working (they
+    // land as NULL). The memory_meta table seeds the resumable backfill
+    // cursor and completion flag that ticket 03 consumes. Purely additive:
+    // no renames, drops, or trigger changes, so older binaries keep opening
+    // newer databases (their shorter migration loop skips cleanly).
+    const cols = db.prepare("PRAGMA table_info(episodes)").all() as { name: string }[];
+    if (cols.length > 0) {
+      if (!cols.some((c) => c.name === "entry_type")) {
+        db.exec("ALTER TABLE episodes ADD COLUMN entry_type TEXT");
+      }
+      if (!cols.some((c) => c.name === "project_hash")) {
+        db.exec("ALTER TABLE episodes ADD COLUMN project_hash TEXT");
+      }
+    }
+    db.exec("CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY, value TEXT)");
+    const seed = db.prepare("INSERT OR IGNORE INTO memory_meta(key, value) VALUES (?, ?)");
+    seed.run(TYPED_SCOPE_BACKFILL_CURSOR_KEY, "0");
+    seed.run(TYPED_SCOPE_BACKFILL_COMPLETE_KEY, "0");
+  },
 ];
 
 export function executeSchema(db: DatabaseType): void {
@@ -183,6 +227,15 @@ export function executeSchema(db: DatabaseType): void {
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_archived_by ON episodes (archived_by)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_user_id ON episodes (user_id)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_run_id ON episodes (run_id)");
+  // Ticket 02 contract indexes: (owner, project hash, source/type, id) with
+  // id last, so recency-ordered scoped reads become index scans. Created after
+  // the migrations so the columns exist on fresh and upgraded databases alike.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_episodes_agent_project_source ON episodes (agent_name, project_hash, source, id)",
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_episodes_agent_project_type ON episodes (agent_name, project_hash, entry_type, id)",
+  );
   if (!hasFts5Support(db)) {
     throw new Error("SQLite install lacks FTS5 support required by the Deep Memory Engine.");
   }
@@ -204,17 +257,32 @@ export function executeSchema(db: DatabaseType): void {
  * tracks the triggers, so its count IS the indexed-document count. An
  * unreadable shadow table (missing, previously corrupted) also triggers a
  * rebuild, which reconstructs the index from the content table.
+ *
+ * Performance probe (Ticket 01): compare `MAX(id)` on both sides instead of
+ * `COUNT(*)`. `episodes.id` is an INTEGER PRIMARY KEY and
+ * `episodes_fts_docsize.id` is its PRIMARY KEY, so both MAX lookups ride the
+ * b-tree (O(log n)) instead of scanning both tables on every cold open.
+ * COUNT is also wrong here as a mixed probe: prune/delete leaves id gaps, so
+ * a MAX-vs-COUNT comparison would rebuild-loop on every open of a healthy
+ * pruned store. MAX-vs-MAX stays stable across gaps.
+ *
+ * Residual limitation: a missing non-max index row alone (present max, hole
+ * in the middle) will not trip this probe. That shape is unreachable through
+ * the triggers — inserts, deletes, and content/tag/agent updates all mirror
+ * into the shadow — so it only arises from manual corruption outside the
+ * store API, where the next content write surfaces it loudly.
  */
 function backfillFtsFromContent(db: DatabaseType): void {
-  const episodes = db.prepare("SELECT COUNT(*) AS c FROM episodes").get() as { c: number };
-  if (episodes.c === 0) return;
-  let indexed = -1;
+  const maxEpisodes = (db.prepare("SELECT MAX(id) AS m FROM episodes").get() as { m: number | null }).m;
+  if (maxEpisodes === null) return;
+  let maxIndexed: number | null = null;
+  let unreadable = false;
   try {
-    indexed = (db.prepare("SELECT COUNT(*) AS c FROM episodes_fts_docsize").get() as { c: number }).c;
+    maxIndexed = (db.prepare("SELECT MAX(id) AS m FROM episodes_fts_docsize").get() as { m: number | null }).m;
   } catch {
-    indexed = -1;
+    unreadable = true;
   }
-  if (indexed !== episodes.c) {
+  if (unreadable || maxIndexed !== maxEpisodes) {
     db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
   }
 }

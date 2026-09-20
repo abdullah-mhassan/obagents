@@ -71,15 +71,16 @@ export function createMemoryCommand(): Command {
       "Rebuild SQLite state.db from the episodes.jsonl mirror. Restores only mirrored episodes; pruned history is not recoverable.",
     )
     .argument("[agent]", "The name of the agent.")
+    .option("--force", "Discard live Episodes newer than the mirror.")
     .action(
-      runCommand(async (providedAgent: string | undefined) => {
+      runCommand(async (providedAgent: string | undefined, options: { force?: boolean }) => {
         const agent = sanitizeName(providedAgent ?? (await selectAgent("Select an agent to rebuild state.db for:")));
 
         if (!agentExists(agent)) {
           fail(`Agent "${agent}" does not exist. Run: obagents create ${agent}`);
         }
 
-        const count = rebuildDbFromJsonl(agent);
+        const count = rebuildDbFromJsonl(agent, { force: options.force });
         logger.success(`Rebuilt state.db for agent "${agent}" (${count} episode(s) restored).`);
       }),
     );
