@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import type { DatabaseType } from "./db.js";
 import { openDatabase, getDbPath } from "./db.js";
 import type { Episode } from "./schema.js";
+import { decodeProjectTag, projectHashForScope } from "./project-tag.js";
 import { getJsonlPath, enqueueJsonlJob } from "./jsonl.js";
 import { logger } from "../utils/logger.js";
 
@@ -146,11 +147,22 @@ export function rebuildDbFromJsonl(
       // single id-ordered pass trips the FK and rolls the whole rebuild back
       // to zero rows.
       const insertStmt = db.prepare(
-        `INSERT INTO episodes (id, agent_name, source, content, tags, supersedes, archived_by, user_id, run_id, metadata, mirrored_in_prose, created_at)
-         VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
+        `INSERT INTO episodes (id, agent_name, source, content, tags, supersedes, archived_by, user_id, run_id, metadata, mirrored_in_prose, created_at, entry_type, project_hash)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const ep of list) {
+        // Typed-scope restore (Ticket 02): recompute the derived columns from
+        // the mirror's legacy tag through the shared decode path — never trust
+        // entry_type/project_hash carried on the line itself (pre-v6 lines lack
+        // them and mirrored values may be stale). NULL/empty tags decode to
+        // NULL columns (unbackfilled third state, same as the write path).
+        // Non-path scopes (e.g. skill tags) hash through path normalization
+        // exactly as the write-path dual-write does, so columns and tags agree
+        // by construction; neutral-shape handling belongs to the backfill.
+        const decoded = decodeProjectTag(ep.tags ?? null);
+        const entryType = decoded.type;
+        const projectHash = decoded.scope == null ? null : projectHashForScope(decoded.scope);
         insertStmt.run(
           ep.id,
           ep.agent_name || agentName,
@@ -162,6 +174,8 @@ export function rebuildDbFromJsonl(
           (ep as Partial<Episode>).metadata ?? null,
           (ep as Partial<Episode>).mirrored_in_prose ?? null,
           ep.created_at,
+          entryType,
+          projectHash,
         );
       }
 
