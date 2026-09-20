@@ -2,7 +2,8 @@ import type { DatabaseType } from "./db.js";
 import { openDatabase } from "./db.js";
 import { DEFAULT_TOOL_CALL_RETENTION_DAYS } from "../utils/constants.js";
 import { rebuildJsonlFromDb } from "./rebuild.js";
-import { projectMatchClause, toScope } from "./project-tag.js";
+import { toScope } from "./project-tag.js";
+import { scopedStrictClause } from "./backfill.js";
 import { scopeMatchClauses, type MemoryScope } from "./scope.js";
 
 export interface PruneOptions {
@@ -49,9 +50,12 @@ export async function pruneStaleEpisodes(
   let aliasedScopeClause = "";
   let scopeParams: string[] = [];
   if (options.scope !== undefined) {
-    const barePm = projectMatchClause(toScope(options.scope.project));
+    // Ticket 03: dry-run paths must not trigger backfill writes. Scoped reads
+    // use the strict hybrid/fast clause; the dry-run guard below skips all
+    // mutations including opportunistic migration.
+    const barePm = scopedStrictClause(db, toScope(options.scope.project));
     bareProjectClause = barePm.clause;
-    const aliasedPm = projectMatchClause(toScope(options.scope.project), "e");
+    const aliasedPm = scopedStrictClause(db, toScope(options.scope.project), "e");
     aliasedProjectClause = aliasedPm.clause;
     projectParams = barePm.params;
     const bareSm = scopeMatchClauses(options.scope);

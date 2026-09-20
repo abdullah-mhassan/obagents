@@ -3,6 +3,8 @@ import { agentExists } from "../vault/agent.js";
 import { pruneStaleEpisodes } from "../memory/decay.js";
 import { rebuildJsonlFromDb, rebuildDbFromJsonl } from "../memory/rebuild.js";
 import { generateMemoryTree } from "../memory/tree.js";
+import { openDatabase } from "../memory/db.js";
+import { migrateNow, BACKFILL_BATCH_SIZE } from "../memory/backfill.js";
 import { DEFAULT_TOOL_CALL_RETENTION_DAYS } from "../utils/constants.js";
 import { sanitizeName } from "./create.js";
 import { logger } from "../utils/logger.js";
@@ -82,6 +84,61 @@ export function createMemoryCommand(): Command {
 
         const count = rebuildDbFromJsonl(agent, { force: options.force });
         logger.success(`Rebuilt state.db for agent "${agent}" (${count} episode(s) restored).`);
+      }),
+    );
+
+  // Subcommand: migrate-now (Ticket 03)
+  memoryCommand
+    .command("migrate-now")
+    .description("Backfill typed-scope columns (entry_type/project_hash) in bounded batches.")
+    .argument("[agent]", "The name of the agent.")
+    .option("--batch-size <number>", "Rows per transaction.", String(BACKFILL_BATCH_SIZE))
+    .option("--dry-run", "Preview remaining unbackfilled rows without migrating.")
+    .action(
+      runCommand(async (providedAgent: string | undefined, options: { batchSize?: string; dryRun?: boolean }) => {
+        const agent = sanitizeName(providedAgent ?? (await selectAgent("Select an agent to migrate memory for:")));
+
+        if (!agentExists(agent)) {
+          fail(`Agent "${agent}" does not exist. Run: obagents create ${agent}`);
+        }
+
+        const batchSize = options.batchSize ? parseInt(options.batchSize, 10) : BACKFILL_BATCH_SIZE;
+        if (isNaN(batchSize) || batchSize <= 0) {
+          fail("Batch size must be a positive number.");
+        }
+
+        // Dry-run opens read-only: zero mutations (no backfill writes, no
+        // meta writes) by construction. A missing store means nothing to migrate.
+        if (options.dryRun === true) {
+          let db;
+          try {
+            db = openDatabase({ agentName: agent, readonly: true });
+          } catch {
+            logger.info(
+              `[Dry Run] Memory migration preview for agent "${agent}": 0 unbackfilled row(s) remaining.`,
+            );
+            return;
+          }
+          try {
+            const result = migrateNow(db, { batchSize, dryRun: true });
+            logger.info(
+              `[Dry Run] Memory migration preview for agent "${agent}": ${result.remaining} unbackfilled row(s) remaining.`,
+            );
+          } finally {
+            db.close();
+          }
+          return;
+        }
+
+        const db = openDatabase({ agentName: agent });
+        try {
+          const result = migrateNow(db, { batchSize });
+          logger.success(
+            `Migrated memory for agent "${agent}": ${result.updated} row(s) backfilled in ${result.batches} batch(es).`,
+          );
+        } finally {
+          db.close();
+        }
       }),
     );
 

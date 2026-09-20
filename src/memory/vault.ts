@@ -16,7 +16,8 @@ import {
   type SearchOptions,
   type ConsolidationStatus,
 } from "./fts.js";
-import { projectMatchClause, toScope } from "./project-tag.js";
+import { toScope } from "./project-tag.js";
+import { scopedStrictClause } from "./backfill.js";
 import { scopeMatchClauses, type MemoryScope } from "./scope.js";
 import type { Episode } from "./schema.js";
 import { appendEpisodeToJsonl } from "./jsonl.js";
@@ -193,7 +194,7 @@ export class AgentMemoryVault {
     scope: MemoryScope,
     consolidationId: number,
   ): void {
-    const { clause: projectClause, params: projectParams } = projectMatchClause(toScope(scope.project));
+    const { clause: projectClause, params: projectParams } = scopedStrictClause(this.db, toScope(scope.project));
     const { clause: scopeClause, params: scopeParams } = scopeMatchClauses(scope);
     const tx = this.db.transaction((cid: number) => {
       const rows = this.db

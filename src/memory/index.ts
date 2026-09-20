@@ -60,6 +60,18 @@ export {
   scopeMatchClauses,
 } from "./scope.js";
 export {
+  migrateNow,
+  runBackfillBatch,
+  isBackfillComplete,
+  kickOpportunisticBackfill,
+  scopedStrictClause,
+  scopedNeutralClause,
+  getBackfillCursor,
+  resetBackfillCache,
+  BACKFILL_BATCH_SIZE,
+  OPPORTUNISTIC_BACKFILL_BATCH_SIZE,
+} from "./backfill.js";
+export {
   pruneStaleEpisodes,
   type PruneOptions,
   type PruneResult,

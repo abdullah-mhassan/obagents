@@ -120,6 +120,13 @@ Prune stale tool-call Episodes (older than the retention window) and superseded 
 - `-d, --days <number>`: Retention period in days for tool calls (default 30).
 - `--dry-run`: Preview the prune counts without deleting anything.
 
+### `obagents memory migrate-now <agent>`
+
+Backfill the typed-scope columns (`entry_type`/`project_hash`) in bounded batches ordered by id, resuming from the persisted cursor. Safe to re-run: completed stores report zero remaining rows.
+
+- `--batch-size <number>`: Rows per transaction (default 1000).
+- `--dry-run`: Preview the remaining unbackfilled row count without migrating anything.
+
 ### `obagents memory tree <agent>`
 
 Generate and output the categorized Markdown memory tree (Active Knowledge only: archived and superseded Episodes are excluded).

@@ -1,6 +1,7 @@
 import type { DatabaseType } from "./db.js";
 import type { Episode, MirroredInProse } from "./schema.js";
-import { decodeProjectTag, projectHashForScope, projectMatchClause, toScope } from "./project-tag.js";
+import { decodeProjectTag, projectHashForScope, toScope } from "./project-tag.js";
+import { kickOpportunisticBackfill, scopedNeutralClause, scopedStrictClause } from "./backfill.js";
 import {
   normalizeMetadata,
   normalizeRunId,
@@ -108,6 +109,10 @@ export function addEpisode(db: DatabaseType, input: AddEpisodeInput): Episode {
   if (!input.skipJsonlMirror) {
     mirrorEpisode(db, input.agentName, row);
   }
+  // Ticket 03 opportunistic backfill: one small bounded batch, best-effort,
+  // never a full migration inside a write. Consolidation rides along for free
+  // because it writes through this same choke point.
+  kickOpportunisticBackfill(db);
   return row;
 }
 
@@ -143,7 +148,9 @@ export function findMemoryEpisodeByContent(
   scope: MemoryScope = {},
   type?: string,
 ): Episode | undefined {
-  const { clause: projectClause, params: projectParams } = projectMatchClause(scope.project, "e");
+  const strictScope = scope.project ? scopedStrictClause(db, toScope(scope.project), "e") : { clause: "", params: [] as string[] };
+  const projectClause = strictScope.clause;
+  const projectParams = strictScope.params;
   const { clause: scopeClause, params: scopeParams } = scopeMatchClauses(scope, "e");
   let typeClause = "";
   const typeParams: string[] = [];
@@ -257,9 +264,13 @@ function agentProjectFilter(options: SearchOptions): {
   // Scope Containment: undefined coerces to the Global Scope sentinel via
   // toScope (the write-path rule), so an unlinked cwd reads Global Scope
   // only. The explicit `global: true` flag stays the sole all-scopes read.
+  // Ticket 03: hybrid `(hash OR legacy)` keeps Active Knowledge exact in
+  // mixed migrated/unmigrated state. Search/tree intentionally stay hybrid
+  // in all states (no completion probe) so neutral-row visibility stays
+  // exact; see scopedNeutralClause.
   const projectMatch = options.global
     ? { clause: "", params: [] as string[] }
-    : projectMatchClause(toScope(options.project), "e", true);
+    : scopedNeutralClause(toScope(options.project), "e");
   // Scope Containment per dimension: user/run filters are always restrictive.
   // Omitted user is local owner, omitted run is durable — never a wildcard,
   // even when `global` widens the project dimension.
@@ -331,7 +342,7 @@ function recentEpisodes(
   const filter = agentProjectFilter(options);
   const activeClause = activeKnowledgeClause(options.activeOnly);
   const sql = `
-    SELECT e.id, e.agent_name, e.source, e.content, e.tags, e.supersedes, e.archived_by, e.user_id, e.run_id, e.metadata, e.mirrored_in_prose, e.created_at, 0 AS rank,
+    SELECT e.id, e.agent_name, e.source, e.content, e.tags, e.supersedes, e.archived_by, e.user_id, e.run_id, e.metadata, e.mirrored_in_prose, e.entry_type, e.project_hash, e.created_at, 0 AS rank,
            (SELECT s.id FROM episodes s WHERE s.supersedes = e.id LIMIT 1) AS superseded_by
     FROM episodes e
     WHERE 1=1
@@ -352,7 +363,7 @@ function lexicalSearch(
 ): SearchHit[] {
   const activeClause = activeKnowledgeClause(activeOnly);
   const sql = `
-    SELECT e.id, e.agent_name, e.source, e.content, e.tags, e.supersedes, e.archived_by, e.user_id, e.run_id, e.metadata, e.mirrored_in_prose, e.created_at, bm25(episodes_fts) AS rank,
+    SELECT e.id, e.agent_name, e.source, e.content, e.tags, e.supersedes, e.archived_by, e.user_id, e.run_id, e.metadata, e.mirrored_in_prose, e.entry_type, e.project_hash, e.created_at, bm25(episodes_fts) AS rank,
            (SELECT s.id FROM episodes s WHERE s.supersedes = e.id LIMIT 1) AS superseded_by
     FROM episodes_fts
     JOIN episodes e ON e.id = episodes_fts.rowid
@@ -453,7 +464,7 @@ export function countMemorySinceLastConsolidation(
   // sentinel so the verdict sees only rows this scope actually owns. User/run
   // follow the same rule via IS NULL (local owner / durable).
   const { clause: projectClause, params: projectParams } =
-    projectMatchClause(toScope(scope.project));
+    scopedStrictClause(db, toScope(scope.project));
   const { clause: scopeClause, params: scopeParams } = scopeMatchClauses(scope);
 
   // Use the consolidation row's id as the tiebreaker: ids are monotonic, so
@@ -515,7 +526,7 @@ export function countNearDuplicates(
   // The bundled scope rides third so old (db, agent, project) call shapes
   // keep working positionally; user/run ride inside the bundle.
   const { clause: projectClause, params: projectParams } =
-    projectMatchClause(toScope(scope.project));
+    scopedStrictClause(db, toScope(scope.project));
   const { clause: scopeClause, params: scopeParams } = scopeMatchClauses(scope);
 
   const rows = db

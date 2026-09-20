@@ -236,6 +236,13 @@ export function executeSchema(db: DatabaseType): void {
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_episodes_agent_project_type ON episodes (agent_name, project_hash, entry_type, id)",
   );
+  // Ticket 03 completion probe: partial index over unbackfilled ids so the
+  // "any tags-bearing row with NULL entry type remains?" check is an index
+  // probe, never a full scan. Untagged rows (tags NULL/'') decode to NULLs by
+  // design and never block completion via the probe predicate.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_episodes_unbackfilled ON episodes (id) WHERE entry_type IS NULL",
+  );
   if (!hasFts5Support(db)) {
     throw new Error("SQLite install lacks FTS5 support required by the Deep Memory Engine.");
   }

@@ -1,7 +1,8 @@
 import type { DatabaseType } from "./db.js";
 import { openDatabase } from "./db.js";
 import type { Episode } from "./schema.js";
-import { projectMatchClause, toScope } from "./project-tag.js";
+import { toScope } from "./project-tag.js";
+import { scopedNeutralClause } from "./backfill.js";
 import { scopeMatchClauses } from "./scope.js";
 
 export interface TreeOptions {
@@ -26,11 +27,7 @@ export function generateMemoryTree(
     // Scope Containment: undefined coerces to the Global Scope sentinel via
     // toScope (the write-path rule), so an unlinked cwd shows Global Scope
     // rows only — never every scope at once.
-    const { clause: projectClause, params: projectParams } = projectMatchClause(
-      toScope(options.projectDir),
-      "",
-      true,
-    );
+    const { clause: projectClause, params: projectParams } = scopedNeutralClause(toScope(options.projectDir), "");
     // Per-scope Active Knowledge: omitted user is local owner, omitted run is
     // durable — never a wildcard. Skills stay global (per-Agent, not per-scope).
     const { clause: scopeClause, params: scopeParams } = scopeMatchClauses({

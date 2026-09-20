@@ -8,6 +8,7 @@ import { openDatabase, getDbPath } from "../../src/memory/db.js";
 import { addEpisode } from "../../src/memory/fts.js";
 import { createMemoryCommand } from "../../src/commands/memory.js";
 import { rebuildJsonlFromDb } from "../../src/memory/rebuild.js";
+import { TYPED_SCOPE_BACKFILL_CURSOR_KEY } from "../../src/memory/schema.js";
 import { getJsonlPath } from "../../src/memory/jsonl.js";
 
 describe("CLI Commands: memory", () => {
@@ -128,5 +129,65 @@ describe("CLI Commands: memory", () => {
     const output = consoleSpy.mock.calls.map((c) => c.join(" ")).join("\n");
     expect(output).toContain(`# Memory Tree: ${agentName}`);
     expect(output).toContain("TypeScript pattern");
+  });
+
+  it("obagents memory migrate-now backfills legacy typed-scope columns", async () => {
+    const dbPath = getDbPath(agentName);
+    const db = openDatabase({ agentName, path: dbPath });
+    // Pre-v6 shape: legacy INSERT without the new columns lands as NULLs.
+    db.prepare(
+      "INSERT INTO episodes (agent_name, source, content, tags) VALUES (?, ?, ?, ?)",
+    ).run(agentName, "memory", "legacy decision for migrate-now", "decision,/projects/alpha");
+    db.close();
+
+    const cmd = createMemoryCommand();
+    cmd.exitOverride();
+
+    await cmd.parseAsync(["node", "obagents", "migrate-now", agentName]);
+
+    const testDb = openDatabase({ agentName, path: dbPath });
+    try {
+      const row = testDb.prepare("SELECT entry_type, project_hash FROM episodes").get() as {
+        entry_type: string | null;
+        project_hash: string | null;
+      };
+      expect(row.entry_type).toBe("decision");
+      expect(row.project_hash).not.toBeNull();
+      const cursor = testDb.prepare("SELECT value FROM memory_meta WHERE key = ?").get(
+        TYPED_SCOPE_BACKFILL_CURSOR_KEY,
+      ) as { value: string } | undefined;
+      expect(cursor?.value).not.toBe("0");
+    } finally {
+      testDb.close();
+    }
+  });
+
+  it("obagents memory migrate-now --dry-run previews without mutating", async () => {
+    const dbPath = getDbPath(agentName);
+    const db = openDatabase({ agentName, path: dbPath });
+    db.prepare(
+      "INSERT INTO episodes (agent_name, source, content, tags) VALUES (?, ?, ?, ?)",
+    ).run(agentName, "memory", "legacy decision for dry-run", "decision,/projects/alpha");
+    db.close();
+
+    const cmd = createMemoryCommand();
+    cmd.exitOverride();
+
+    await cmd.parseAsync(["node", "obagents", "migrate-now", agentName, "--dry-run"]);
+
+    // Hard Dry-Run Guarantee: no episode writes, no cursor writes.
+    const testDb = openDatabase({ agentName, path: dbPath });
+    try {
+      const row = testDb.prepare("SELECT entry_type FROM episodes").get() as {
+        entry_type: string | null;
+      };
+      expect(row.entry_type).toBeNull();
+      const cursor = testDb.prepare("SELECT value FROM memory_meta WHERE key = ?").get(
+        TYPED_SCOPE_BACKFILL_CURSOR_KEY,
+      ) as { value: string } | undefined;
+      expect(cursor?.value).toBe("0");
+    } finally {
+      testDb.close();
+    }
   });
 });
