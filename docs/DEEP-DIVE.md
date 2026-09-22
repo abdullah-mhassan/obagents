@@ -1,18 +1,13 @@
 # OB Agents — Deep-Dive Technical Analysis
 
-> [!WARNING]
-> **Stale snapshot.** This doc was written against v0.3.1 (~7,000 LoC) and
-> has not been rewritten for the 0.0.6 review-hardening workstreams (01–09).
-> The mechanical facts below (core-target count, module paths, LoC, lock
-> shape) have been corrected to match the current source, but the behavioral
-> sections still describe the pre-hardening design: the Link Graph §5
-> ("updates both sides atomically") predates the journal + `doctor` repair;
-> the gateway model in §6/§10 predates per-project `obagents-<hash>` entries;
-> the rollback story in §9 predates non-destructive byte-restore; and the
-> smoke flow in §16 predates the isolated-vault rewrite. For current
-> behavior, read [cli-reference.md](cli-reference.md), [hive.md](hive.md),
-> [sharing.md](sharing.md), and the `Unreleased` section of
-> [../CHANGELOG.md](../CHANGELOG.md).
+> [!NOTE]
+> **History.** This doc was written against v0.3.1 (~7,000 LoC) and refreshed
+> for the 0.0.6 review-hardening workstreams (01–10): §§5, 6, 9, 10, 16 now
+> describe the journaled Link Graph, per-project `obagents-<hash>` entries,
+> byte-restore rollback, trust-contained gateway, and isolated-vault smoke.
+> For the normative contract, read [cli-reference.md](cli-reference.md),
+> [hive.md](hive.md), [sharing.md](sharing.md), and the `Unreleased` section
+> of [../CHANGELOG.md](../CHANGELOG.md).
 
 > A full read-through of `abdullah-mhassan/obagents` (v0.0.6, ~11,100 LoC `src/` / ~12,900 LoC `tests/`).
 > Every claim here is grounded in the source under `src/`, `templates/`, `docs/`.
@@ -30,12 +25,13 @@ The clever bit: it treats agent → project → target as a **bidirectional grap
 ## 2. The Module Map
 
 ```
-src/
-├── cli.ts                  # 64 LoC — commander program, 12 subcommands
-├── commands/               # 12 files, ~2,000 LoC — thin CLI wrappers
+src/                         # 72 files
+├── cli.ts                  # commander program, 14 subcommands
+├── commands/               # 15 files — thin CLI wrappers
 │   ├── create, list, delete, edit
 │   ├── link, unlink, sync, activate
-│   ├── diff, consolidate, serve
+│   ├── diff, doctor, consolidate, serve
+│   ├── memory, gateway
 │   └── runner.ts           # shared `runCommand` / `fail` / `selectAgent`
 ├── vault/                  # the data plane
 │   ├── agent.ts            # CRUD + name validation + delete-with-cleanup
@@ -170,19 +166,23 @@ So every agent — no matter whose SOUL.md it has — gets the same memory disci
 ## 5. The Link Graph: Where Invariants Live
 
 `src/vault/link-graph.ts` is the single module that owns the bidirectional write.
+`src/vault/link-journal.ts` + `src/vault/doctor.ts` make it crash-safe and repairable.
 
 ```ts
-async link(agent, targets, projectDir, options) {   // options.replace: union (default) vs replace target set
-  // project side: add agent to linkedAgents, set activeAgent if none
-  // agent side: append { projectDir, targets: [...new Set(targets)] } to links[]
-}
-async unlink(agent, targets, projectDir, { keepProject }) {
-  // agent side: remove targets from link, or remove the whole link if no targets left
-  // project side: if !keepProject and no remaining targets → remove from linkedAgents
+async updateLinkState(agent, projectDir, targets, action, options) {
+  // under withLinkGraphLock (one op-level lock domain for all three stores):
+  //   1. repairLinkGraphLocked() — roll forward any crashed predecessor's intent
+  //   2. writeLinkIntent({ agent, projectDir, targets, action }) — before first store
+  //   3. write Project Config → Agent Metadata → Registry (each verified on rollback)
+  //   4. clearLinkIntent() — after the last store
 }
 ```
 
-The invariant ("agent is linked to project iff project lists that agent") is enforced here in one module. The graph has two write APIs (`updateAgentMeta`, `updateProjectConfig`) and every mutation flows through them.
+The invariant ("agent is linked to project iff project lists that agent") is enforced here in one module. The graph has two write APIs (`updateAgentMeta`, `updateProjectConfig`) and every mutation flows through `updateLinkState`; the Registry is treated as derived.
+
+Crash safety: the intent record (`.linkgraph-journal.json`: `opId`, `pid`, `agentName`, `projectDir`, `targets`, `action`) is written before the first store. A crash between stores leaves the intent behind; the next `updateLinkState` entry or `obagents doctor --fix` rolls it forward. Rollback never overwrites a concurrently changed store — it restores a store only when it still holds exactly what this operation wrote, otherwise it throws `LinkGraphConflictError` and keeps the intent for `doctor --fix`.
+
+`doctor` reports 9 finding kinds (`unfinished-intent`, `edge-missing-project-side`, `edge-missing-agent-side`, `registry-targets-mismatch`, `missing-registry-entry`, `registry-orphan`, `dangling-project-agent`, `active-agent-invalid`, `corrupt-store`). `doctor -p` scopes project discovery; intent repair itself stays global. Pure reads bypass the intent (a transient torn read is possible, never a permanent disagreement).
 
 `getProjectsForAgent` / `getAgentsForProject` / `getTargetsForAgent` / `getActiveAgentForProject` are the read API. The `diff` command uses `getActiveAgentForProject()` to know which agent to compile against; `sync` uses `getProjectsForAgent()` to know which projects to push to.
 
@@ -228,7 +228,7 @@ The core 8:
 
 **Codex is special-cased**: there's no JSON config file — it shells out to `codex mcp add obagents-<projectHash> -- <bin> serve --project <dir>`. The `afterWrite` hook fires after the markdown is written; `afterClean` runs `codex mcp remove` (kept while a roster-mate still uses the Target). The `--scope user` flag is only appended when the installed CLI advertises `--scope` (probed once per process from `codex mcp add --help`), so both older and current Codex CLIs work. **Registration failures fail the link loudly** — the error is logged and rethrown, never swallowed — so `link --target codex` can never exit 0 claiming success while the server was never registered.
 
-**Antigravity is special-cased**: writes to a global path `~/.gemini/config/mcp_config.json`, not a project-local file. So linking the same agent from two projects would clobber — there's a documented tradeoff here.
+**Antigravity is special-cased only for its path**: it writes to the global file `~/.gemini/config/mcp_config.json`, not a project-local file — but the *key* is still per-project (`obagents-<projectHash>`), so two projects coexist as two keys in one file. `unlink` retracts exactly the entry `link` wrote (kept while a roster-mate still uses the Target, including legacy `obagents-<agent>-<hash>` and bare `obagents` retirement). `diff` and `gateway status` share the single expected-args definition in `linker/mcp-naming.ts` (`serve --project <resolved dir>`), so they always agree.
 
 ---
 
@@ -287,29 +287,26 @@ The important constraint: **diff is scoped strictly to targets registered for th
 
 ## 9. The Transactional Failure-Safety
 
-`vault/sync.ts` (`VaultSyncEngine`) is where the "transactional" claim is realized:
+`vault/sync.ts` (`VaultSyncEngine`) is where the "transactional" claim is realized: target writes first (with byte snapshots), graph commit inside the same rollback scope last.
 
 ```ts
 async linkAgent(name, options) {
+  const projectDir = canonicalProjectDir(options.projectDir); // subdir → ancestor root
+  const preExisting = new Set(await getTargetsForAgent(name, projectDir));
+  const byteSnapshots = snapshotPreExistingTargetBytes(targets ∩ preExisting);
   const appliedTargets = [];
   try {
-    for (const key of targets) {
-      await this.targetEngine.applyTargets(name, projectDir, [key], {...});
-      appliedTargets.push(key);
-    }
+    for (const key of targets)
+      appliedTargets.push(await targetEngine.applyTarget(name, projectDir, key, {...}));
+    if (!options.dryRun)
+      await graph.updateLinkState(name, projectDir, targets, "link", { replace });
   } catch (err) {
-    if (!options.dryRun && appliedTargets.length > 0) {
-      // ROLLBACK: best-effort unlink what we just applied
-      try {
-        await this.targetEngine.removeTargets(name, projectDir, appliedTargets);
-      } catch { /* preserve primary error */ }
+    if (!options.dryRun) {
+      // remove only what this run newly created; byte-restore pre-existing files
+      await removeTargets(newTargets);           // best-effort
+      await restoreBytes(preExistingTargets);    // exact bytes incl. `generated` marker
     }
-    throw err;
-  }
-
-  // Only commit to the graph AFTER all targets succeeded
-  if (!options.dryRun) {
-    await this.graph.link(name, targets, projectDir);
+    throw err instanceof RollbackFailedError ? err : err; // graph never committed
   }
 }
 ```
@@ -318,21 +315,15 @@ So if you `link orchestrator -t cursor -t opencode -t copilot` and Copilot blows
 1. Writes Cursor ✅
 2. Writes OpenCode ✅
 3. Just blew up on Copilot ❌
-4. Rollback path: byte-restores any pre-existing Target files from snapshots taken before the run, and removes only what this run newly created (best-effort)
-5. Throws the original error
+4. Rollback: removes only the newly created Target files, **byte-restores** any pre-existing Target files from pre-run snapshots (a failed `link`/`sync` never destroys wiring that existed before the command)
+5. Throws the original error; on rollback failure throws `RollbackFailedError` with manual `unlink`/`diff` recovery steps
 6. **The link graph is never written** — the agent is not "linked" to any project from the CLI's perspective
-
-> [!NOTE]
-> **Pre-hardening text.** The walkthrough above originally described the
-> rollback as "unlinks Cursor + OpenCode" (deleting what it just wrote).
-> Since the hardening, step 4 restores pre-existing wiring byte-for-byte
-> instead of deleting it — a failed `link`/`sync` never destroys wiring that
-> existed before the command. See `cli-reference.md` and the CHANGELOG.
 
 `unlinkAgent` has the same pattern in reverse: removes from targets first, then commits the graph unlink last. The README's "automatic rollback on error, committing graph metadata only on success" is exactly this code.
 
-> [!NOTE]
-> **Multi-Project Sync Scope**: When running `obagents sync <agent>` across $N$ linked projects, transactional rollback is atomic per `linkAgent` call (per project). If project $K$ fails during sync, project $K$'s target changes roll back without modifying graph state, while previously completed project syncs remain committed.
+**Multi-project sync scope**: `obagents sync <agent>` is atomic per `linkAgent` call (per project). If project $K$ fails, project $K$ rolls back without modifying graph state, while previously completed projects stay committed.
+
+**Canonical identity**: `link`/`unlink`/`sync`/`activate`/`diff` all resolve through `resolveCanonicalProjectDir` (discovered ancestor root, else self), so a link from `repo/sub` keys the same project as a link from `repo`. `--target` is repeatable and comma-separated on both `link` and `unlink`.
 
 A subtle but important detail: `deleteAgent()` does **target cleanup before graph removal** — the inverse order from link/unlink, because on delete you want the target files gone even if the graph write fails. The order is:
 
@@ -351,18 +342,21 @@ So the "failing closed on error" claim is real: if step 1 throws, you have a cle
 
 Tools registered (in `mcp/tools/`):
 
-**Memory (the 4 "self" tools)**:
-- `read_state()` → compiled SOUL+MEMORY+USER
-- `update_state({ type, summary, supersedes?, project? })` → structured episode write
-- `search_history({ query, limit, global? })` → FTS5 ranked search
-- `learn_skill({ name, protocol })` → write `skills/<name>/SKILL.md` + pointer episode
+**Memory (the 5 "self" tools)**:
+- `read_state({ targetAgent?, project? })` → compiled SOUL+MEMORY+USER (scope-contained)
+- `update_state({ type, summary | rawText, supersedes?, project?, userId?, runId?, metadata? })` → structured episode write (or propose-and-record from `rawText`); screened, capped, deduped
+- `propose_state({ rawText })` → local propose-only drafts, writes nothing
+- `search_history({ query, limit?, top_k?, threshold?, hybrid?, global?, project?, userId?, runId?, metadataFilter?, unmirroredOnly? })` → FTS5 lexical (optional vector rerank) search
+- `learn_skill({ name, protocol })` → write `skills/<name>/SKILL.md` + pointer episode (symlink-guarded, capped, screened)
 
 **Hive (the 5 "team" tools)**:
 - `create_agent({ name, description })` → `vault.createAgent`
-- `link_agent({ name, targets, projectPath? })` → `vaultSync.linkAgent`
-- `consolidate_agent({ name, summary })` → `consolidateMemory`
-- `load_agent_context({ targetAgent })` → `compileAgent` of another agent (full state)
-- `consult_agent({ targetAgent, query, limit? })` → FTS5 search in *another* agent's vault
+- `link_agent({ name, targets, projectPath?, extendRoster? })` → `vaultSync.linkAgent` (core targets only; roster-guarded)
+- `consolidate_agent({ name, summary, project?, userId?, runId?, coreFile? })` → archive-first `consolidateCoreFile` (`MEMORY` default, `USER` global-only; roster-checked)
+- `load_agent_context({ targetAgent, project? })` → `compileAgent` of another agent (full state)
+- `consult_agent({ targetAgent, query, limit?, top_k?, threshold?, hybrid?, project?, userId?, runId?, metadataFilter?, unmirroredOnly? })` → scoped search in *another* agent's vault
+
+Trust boundary: every `project`/`projectPath` argument resolves through the gateway to the server's startup project tree (symlinks canonicalized first) — a model cannot name an arbitrary directory. `link_agent`/`consolidate_agent`/`consult_agent`/`load_agent_context` enforce the roster check (extending a non-empty roster needs `extendRoster: true`). `diff`/`gateway status` check the same per-project `obagents-<hash>` entry. Blocked memory content is redacted (hash+length) in the Hive audit log.
 
 ### 10.1 `withAgentContext` — the tool-call logging seam
 
@@ -430,7 +424,7 @@ CREATE VIRTUAL TABLE episodes_fts USING fts5(
 );
 ```
 
-With AI/AD/AU triggers to keep FTS in sync. WAL journal mode. Foreign keys ON. Migration: `PRAGMA table_info(episodes)` → `ALTER TABLE ... ADD COLUMN supersedes` if missing.
+With AI/AD/AU triggers to keep FTS in sync. WAL journal mode (`busy_timeout=5000`). Foreign keys ON. Version-gated migrations via `PRAGMA user_version`: `supersedes` (v1), `archived_by` (v2, consolidation coverage), canonical Project Tag backfill (v3), `user_id`/`run_id`/`metadata`/`mirrored_in_prose` dimensions (v4+). Pre-FTS databases get their full-text index backfilled on open (probed via `_docsize`); `memory rebuild-db` is two-pass (NULL-then-fix dangling refs) with pre-replace verification.
 
 ### 11.2 The compound tag format
 
@@ -472,10 +466,11 @@ So `needsConsolidation` means "there's either a lot of new noise or real redunda
 
 ### 11.5 Consolidation itself
 
-`consolidateMemory(agent, summary, { projectDir })`:
-1. Reads current `MEMORY.md` (project-scoped if `projectDir`)
-2. Adds a `source: "consolidation"` episode with the full archived content + tags
+`consolidateMemory(agent, summary, { projectDir })` (archive-first, scope-contained, screened):
+1. Screens the summary (instruction-injection / credential-exfiltration / invisible-Unicode); rejection leaves state byte-identical
+2. Under the cross-process `<MEMORY.md>.lock`, archives the current `MEMORY.md` as a `source: "consolidation"` episode **before** overwriting
 3. Writes the new summary (max 2,500 chars — `MEMORY_CHAR_LIMIT`) to `MEMORY.md`
+4. Prunes only the archived scope's rows (`archived_by`); other projects/users/runs untouched. `consolidateUserPreferences` mirrors the contract for agent-global `USER.md` (marks nothing).
 
 The new MEMORY.md is the agent's "current view"; the archived full text lives in the SQLite store. MEMORY.md is regenerated per read by `compileAgent`, so it's always derivable from the store.
 
@@ -551,13 +546,13 @@ The orchestrator archetype (`templates/archetypes/orchestrator/SOUL.md`) is the 
 
 ## 16. The Smoke Test
 
-`scripts/smoke.mjs` is a 110-line end-to-end test that:
-1. Runs against an isolated vault (`$OBAGENTS_VAULT_DIR` if set, otherwise a throwaway temp dir) and a throwaway `HOME` — and refuses to run when `OBAGENTS_VAULT_DIR` points at the real vault
-2. Drives the built CLI through the full lifecycle (create, link, diff --fix, sync, consolidate, delete)
+`scripts/smoke.mjs` is a ~160-line end-to-end test (14 asserts) that:
+1. Runs against an isolated vault (`$OBAGENTS_VAULT_DIR` if set, otherwise a throwaway temp dir) plus a fake `HOME` (so `~/.cursor/mcp.json`, `~/.claude.json`, … never touch the real home) — and **refuses** to run when `OBAGENTS_VAULT_DIR` points at the real vault; removal is restricted to temp paths, with `SIGINT`/`SIGTERM` cleanup
+2. Drives the built CLI through the full lifecycle (create, template create, archetype create, link, drifted `diff --fix`, sync, consolidate, delete)
 3. Asserts on filesystem state
-4. Cleans up the throwaway vault afterwards; a caller-supplied vault dir is left alone
+4. Cleans up only what it created; a caller-supplied vault dir is left alone
 
-Run via `pnpm smoke`. Required to pass before `prepublishOnly` (so before npm publish). This is the closest thing the repo has to an integration test against the real filesystem, and it backs up first — so it's safe to run on a working machine. Smart.
+Run via `pnpm smoke`. Required to pass in CI (`lint → typecheck → test → build → smoke`) and `prepublishOnly`. This is the closest thing the repo has to an integration test against the real filesystem, and it never touches the real vault — so it's safe to run on a working machine. Smart.
 
 ---
 

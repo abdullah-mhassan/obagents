@@ -61,7 +61,7 @@ Inject the compiled agent brain into the target tool's configuration in the curr
 
 ### `obagents unlink <agent>`
 
-Remove the injected OB Agents configuration from the target tool.
+Remove the injected OB Agents configuration from the target tool. Resolves the project the same canonical way as `link` (a subdirectory resolves to its ancestor project root), so a link created from `repo/sub` is reachable from `repo`. There is intentionally no `-p/--project` flag — run from inside the project (or its subdirectory).
 
 - `-t, --target <target>`: Specific Target to unlink (any of the 17 catalog entries, so legacy wiring can be cleaned up). Repeatable and comma-separated, like `link`.
 - `--all`: Unlink from every target this agent is currently linked to in the current project. Mutually exclusive with `--target`.
@@ -86,7 +86,7 @@ When the project lists linked agents but none of their targets can be inspected 
 
 Check the Link Graph for disagreement between its three metadata stores (Project Config, Agent Metadata, Registry) and for unfinished link operations. Reports every disagreement and exits non-zero when any is found.
 
-- `-p, --project <path>`: Project directory to include (default: current directory).
+- `-p, --project <path>`: Project directory to include in discovery (default: current directory). Intent repair itself stays global — `--fix` rolls forward any unfinished link operation vault-wide, then reconciles the stores and re-checks.
 - `--fix`: Roll forward any unfinished operation, reconcile the stores, and re-check. No-op when everything is already consistent. Disagreements that cannot be reconciled automatically must be moved aside by hand, then `--fix` re-run.
 
 ## Memory
