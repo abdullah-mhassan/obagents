@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { fs, writeJsonAtomic } from "../utils/fs.js";
 import { getVaultRoot } from "../utils/paths.js";
@@ -12,6 +13,13 @@ export interface LinkIntentOptions {
   keepProject?: boolean;
   /** The agent that re-applied targets will serve as the new active agent (unlink fallback). */
   activeAgent?: string;
+  /**
+   * Roster extension consent (MCP `link_agent` only): extending a non-empty
+   * roster requires `extendRoster: true`. Persisted with the intent so a
+   * crash between intent write and commit replays with the guard enforced —
+   * never a silent roster extension.
+   */
+  guardRoster?: { extendRoster?: boolean; wasMember?: boolean };
 }
 
 export interface LinkIntent {
@@ -50,10 +58,45 @@ export function getLinkJournalPath(): string {
  * Per-store locks are still taken inside (nested, distinct keys); lock order
  * is always operation-lock first, so nesting cannot deadlock. Never nest one
  * `withLinkGraphLock` inside another: use the `*Locked` variants instead.
+ *
+ * Dry-run previews intentionally skip this lock (see the torn-read note on
+ * `TORN_READ_NOTE`): previews stay contention-free and side-effect-free, but
+ * a concurrent link/unlink mid-preview may tear the read. Callers needing a
+ * consistent preview must take the lock themselves.
  */
+const lockStorage = new AsyncLocalStorage<boolean>();
 export function withLinkGraphLock<T>(fn: () => Promise<T>): Promise<T> {
-  return withFileLock(getLinkJournalPath(), fn);
+  if (isLinkGraphLockHeld()) {
+    throw new Error("withLinkGraphLock must not be nested. Use the *Locked variant instead.");
+  }
+  // AsyncLocal scope starts INSIDE the file lock (after acquisition), so
+  // only code actually holding the lock observes a held lock. An accidental
+  // unlocked caller running concurrently with a holder still observes false.
+  return withFileLock(getLinkJournalPath(), () => lockStorage.run(true, fn));
 }
+
+/**
+ * True while the current async execution holds the Link Graph operation
+ * lock. `updateLinkStateLocked` (and every other `*Locked` core) asserts
+ * this, so future callers cannot accidentally bypass the operation lock and
+ * reopen the metadata race.
+ */
+export function isLinkGraphLockHeld(): boolean {
+  return lockStorage.getStore() === true;
+}
+
+/**
+ * The one documented torn-read tradeoff for dry-run previews (ticket 02):
+ * dry-run reads skip the operation lock to stay contention-free and
+ * side-effect-free (Hard Dry-Run Guarantee), so a link/unlink landing
+ * mid-preview may produce a torn (partially old, partially new) preview.
+ * The preview never mutates; callers needing a consistent snapshot should
+ * hold `withLinkGraphLock` around the read.
+ */
+export const TORN_READ_NOTE =
+  "Dry-run previews skip the Link Graph operation lock: they never mutate, " +
+  "but a concurrent link/unlink may tear the read. Hold withLinkGraphLock " +
+  "around the preview when consistency matters.";
 
 /**
  * Records the intent of an `updateLinkState` operation BEFORE its first store
@@ -72,7 +115,12 @@ export async function writeLinkIntent(intent: NewLinkIntent): Promise<LinkIntent
     projectDir: intent.projectDir,
     targets: [...intent.targets],
     action: intent.action,
-    options: intent.options ? { ...intent.options } : undefined,
+    options: intent.options
+      ? {
+          ...intent.options,
+          guardRoster: intent.options.guardRoster ? { ...intent.options.guardRoster } : undefined,
+        }
+      : undefined,
   };
   await writeJsonAtomic(getLinkJournalPath(), record);
   return record;

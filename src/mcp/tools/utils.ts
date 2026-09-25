@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { MemoryStore } from "../../memory/store.js";
 import { agentExists, validateAgentName } from "../../vault/agent.js";
 import { vaultSyncEngine } from "../../vault/sync.js";
+import { normalizeProjectOption, resolveCanonicalProjectDir } from "../../vault/project.js";
 import { TOOL_CALL_LOG_SKIP, TOOL_CALL_ARGS_MAX_CHARS } from "../../utils/constants.js";
 import { encodeProjectTag, toScope } from "../../memory/project-tag.js";
 
@@ -116,31 +117,51 @@ export function withAgentContext<T>(
       const targetAgent = raw.targetAgent as string | undefined;
       const peeled = { ...raw } as Record<string, unknown>;
       delete peeled.targetAgent;
-      let project: string | undefined;
-      if (options.resolveGateway) {
-        project = peeled.project as string | undefined;
-        delete peeled.project;
-      }
+      // Per-call project override in both modes: the effective Project is
+      // the override falling back to the served project. Stripped here so
+      // handlers scope via servedProject (already effective + canonical)
+      // instead of raw spellings. Empty, whitespace, and non-string values
+      // normalize to undefined so both branches share the
+      // override-fallbacks-to-served rule instead of throwing on "".
+      const rawProject = peeled.project;
+      const perCallProject =
+        typeof rawProject === "string" && rawProject.trim() !== "" ? rawProject : undefined;
+      delete peeled.project;
 
       let agent: string;
       let servedProject: string | undefined;
       if (options.resolveGateway) {
-        const resolved = await options.resolveGateway({ targetAgent, project });
+        const resolved = await options.resolveGateway({ targetAgent, project: perCallProject });
         agent = resolved.agent;
-        servedProject = resolved.projectDir;
+        // Canonical identity like the Hive roster checks: a subdirectory
+        // spelling enforces the ancestor root's roster, not an empty subdir.
+        // Re-resolve + re-check below so a gateway started in a subdirectory
+        // cannot enforce the subdir roster while writing to the parent root.
+        servedProject = resolveCanonicalProjectDir(resolved.projectDir);
       } else {
         agent = targetAgent ? validateAgentName(targetAgent) : agentName;
-        servedProject = options.projectDir;
+        // Standalone mode has no gateway to enforce the roster: the
+        // effective Project (per-call override falling back to the server
+        // default, normalized symmetrically via the shared helper) carries
+        // the guard here, exactly like the linked branch. Bootstrap (empty
+        // roster) stays open.
+        const effective = normalizeProjectOption(perCallProject, options.projectDir);
+        if (effective !== undefined) {
+          servedProject = resolveCanonicalProjectDir(effective);
+        } else {
+          servedProject = undefined;
+        }
       }
 
       if (!agentExists(agent)) {
         return errorResult(`Agent "${agent}" does not exist.`);
       }
 
-      // Standalone mode has no gateway to enforce the roster: check it here
-      // so an unlinked agent's memory cannot be pulled into another project
-      // via targetAgent. Bootstrap (empty roster) stays open.
-      if (!options.resolveGateway && servedProject) {
+      // Roster enforcement always runs on the effective (canonical) Project
+      // in both branches: a populated roster that does not list the agent
+      // rejects, so no write escapes Scope Containment via a per-call
+      // override. Bootstrap (empty roster) stays open.
+      if (servedProject) {
         const roster = await vaultSyncEngine.getAgentsForProject(servedProject);
         if (roster.length > 0 && !roster.includes(agent)) {
           return errorResult(

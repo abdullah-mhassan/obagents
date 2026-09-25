@@ -2,8 +2,10 @@ import { getAgentMeta, initializeAgentMeta, updateAgentMeta as updateAgentMetaSt
 import { projectVault, normalizeProjectPath, type ProjectConfig } from "./project.js";
 import { updateRegistry, type AgentRegistryEntry } from "./registry.js";
 import { type SupportedTarget } from "../utils/constants.js";
-import { clearLinkIntent, withLinkGraphLock, writeLinkIntent } from "./link-journal.js";
+import { clearLinkIntent, isLinkGraphLockHeld, withLinkGraphLock, writeLinkIntent } from "./link-journal.js";
 import { repairLinkGraphLocked } from "./doctor.js";
+import { getAgentMetaPath, isSafeAgentName } from "../utils/paths.js";
+import { fs } from "../utils/fs.js";
 
 export type LinkStateAction = "link" | "unlink";
 
@@ -19,7 +21,7 @@ export interface UpdateLinkStateOptions {
    * check-then-act window. CLI `link` never sets this — explicit operator
    * links may always extend the roster.
    */
-  guardRoster?: { extendRoster?: boolean };
+  guardRoster?: { extendRoster?: boolean; wasMember?: boolean };
 }
 
 /**
@@ -108,9 +110,10 @@ export class LinkGraph {
   /**
    * Lock-free core of {@link updateLinkState}. The caller MUST hold
    * `withLinkGraphLock` (e.g. a `linkAgent`/`unlinkAgent` that already holds
-   * the operation lock across its file writes) — calling this without the
-   * lock reopens the metadata race. Crashes mid-operation still leave the
-   * intent record behind for `doctor --fix`, exactly as the locking wrapper.
+   * the operation lock across its file writes) — enforced at runtime: calls
+   * outside the lock throw instead of reopening the metadata race. Crashes
+   * mid-operation still leave the intent record behind for `doctor --fix`,
+   * exactly as the locking wrapper.
    */
   async updateLinkStateLocked(
     agentName: string,
@@ -119,12 +122,45 @@ export class LinkGraph {
     action: LinkStateAction,
     options: UpdateLinkStateOptions = {},
   ): Promise<void> {
-    const normProject = normalizeProjectPath(projectDir);
+    if (!isLinkGraphLockHeld()) {
+      throw new Error(
+        "updateLinkStateLocked must be called under withLinkGraphLock. " +
+          "Use updateLinkState (locking) or hold the operation lock across file writes first.",
+      );
+    }
+    // Canonical Project identity, re-resolved inside the lock: a subdirectory
+    // spelling converges on the ancestor root, so pre-check messaging,
+    // enforcement, and every store agree even if the project root appeared
+    // between the pre-check and lock acquisition.
+    const normProject = projectVault.resolveCanonicalProjectDir(projectDir);
     const validTargets = targets as SupportedTarget[];
 
+    // Roll forward whatever a crashed predecessor left behind first, before
+    // validating this operation: a validation failure must not wedge the
+    // journal for the next operation.
+    await repairLinkGraphLocked();
+
+    // In-lock Agent existence re-validation: a concurrent delete between the
+    // caller's pre-check and lock acquisition must fail here instead of
+    // resurrecting empty metadata (updateAgentMeta would otherwise mint a
+    // fresh default when agent.json is missing) with fresh working memory.
+    // The metadata file (not the directory) is the liveness signal: a
+    // present-but-empty dir from a crashed create or partial delete still
+    // counts as gone.
+    if (!isSafeAgentName(agentName) || !fs.existsSync(getAgentMetaPath(agentName))) {
+      throw new Error(`Agent "${agentName}" does not exist. Run: obagents create ${agentName}`);
+    }
+
     {
-      // Roll forward whatever a crashed predecessor left behind first.
-      await repairLinkGraphLocked();
+      // Snapshot pre-operation Roster membership for crash replay: an
+      // idempotent relink of an existing member must roll forward even when
+      // others are present, while a true extension without consent rolls back.
+      let wasMember = false;
+      try {
+        wasMember = (await projectVault.getProjectConfig(normProject)).linkedAgents.includes(agentName);
+      } catch {
+        wasMember = false;
+      }
 
       await writeLinkIntent({
         agentName,
@@ -135,6 +171,7 @@ export class LinkGraph {
           replace: options.replace,
           keepProject: options.keepProject,
           activeAgent: options.activeAgent,
+          guardRoster: options.guardRoster ? { ...options.guardRoster, wasMember } : undefined,
         },
       });
 
@@ -447,15 +484,47 @@ export class LinkGraph {
   ): Promise<void> {
     const normProject = normalizeProjectPath(projectDir);
     await withLinkGraphLock(async () => {
-      if (agent !== undefined) {
-        const config = await projectVault.getProjectConfig(normProject);
-        if (!config.linkedAgents.includes(agent)) {
-          throw new Error(`Cannot set active agent to "${agent}" because it is not linked to project "${projectDir}".`);
-        }
+      await this.setActiveAgentLocked(normProject, agent);
+    });
+  }
+
+  /**
+   * Lock-free core of {@link setActiveAgentForProject} for callers that
+   * already hold the operation lock (e.g. `activateAgent` holding the
+   * whole-operation lock across Target writes). Asserts lock ownership like
+   * {@link updateLinkStateLocked}. Re-validates membership inside the lock so
+   * a concurrent unlink cannot leave files flipped with stale metadata.
+   */
+  async setActiveAgentLocked(
+    projectDir: string,
+    agent: string | undefined,
+  ): Promise<void> {
+    if (!isLinkGraphLockHeld()) {
+      throw new Error(
+        "setActiveAgentLocked must be called under withLinkGraphLock. " +
+          "Use setActiveAgentForProject (locking) instead.",
+      );
+    }
+    const normProject = projectVault.resolveCanonicalProjectDir(projectDir);
+    if (agent !== undefined) {
+      // Membership first (pinned contract: unknown names report "not
+      // linked"), then vault liveness for dangling roster entries from a
+      // concurrent delete. The write below re-checks membership atomically
+      // inside the patch callback so a linkedAgents change between this
+      // read and the write cannot slip through.
+      const pre = await projectVault.getProjectConfig(normProject);
+      if (!pre.linkedAgents.includes(agent)) {
+        throw new Error(`Cannot set active agent to "${agent}" because it is not linked to project "${normProject}".`);
       }
-      await this.updateProjectConfig(normProject, (config) => {
-        return { ...config, activeAgent: agent };
-      });
+      if (!isSafeAgentName(agent) || !fs.existsSync(getAgentMetaPath(agent))) {
+        throw new Error(`Agent "${agent}" does not exist. Run: obagents create ${agent}`);
+      }
+    }
+    await this.updateProjectConfig(normProject, (config) => {
+      if (agent !== undefined && !config.linkedAgents.includes(agent)) {
+        throw new Error(`Cannot set active agent to "${agent}" because it is not linked to project "${normProject}".`);
+      }
+      return { ...config, activeAgent: agent };
     });
   }
 

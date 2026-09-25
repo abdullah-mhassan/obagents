@@ -27,6 +27,16 @@ export function createSyncCommand(): Command {
           case "no-targets":
             logger.warning(`Agent "${agent}" has no linked targets to sync.`);
             return;
+          case "error":
+            for (const projectOutcome of report.projects) {
+              for (const warning of projectOutcome.warnings) {
+                logger.warning(`  ${warning}`);
+              }
+            }
+            fail(
+              `Sync for agent "${agent}" failed in every project (${report.errors.length} error(s)): ${report.errors.join("; ")}`,
+            );
+            break;
           case "success":
             for (const projectOutcome of report.projects) {
               for (const warning of projectOutcome.warnings) {

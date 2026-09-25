@@ -1,5 +1,5 @@
 import { readdir } from "node:fs/promises";
-import { getAgentDir, getAgentsDir, getRegistryPath, isSafeAgentName } from "../utils/paths.js";
+import { getAgentDir, getAgentMetaPath, getAgentsDir, getRegistryPath, isSafeAgentName } from "../utils/paths.js";
 import { fs } from "../utils/fs.js";
 import { CorruptStoreError } from "../utils/errors.js";
 import { type SupportedTarget } from "../utils/constants.js";
@@ -582,8 +582,91 @@ export async function repairLinkGraphLocked(
   // would be "repaired" by resurrecting the removed edge.
   const intent = await readLinkIntent();
   if (intent) {
+    // Live path re-resolves inside the lock; replay must converge on the
+    // same canonical identity or roster reads and edge keys diverge.
+    const canonicalDir = projectVault.resolveCanonicalProjectDir(intent.projectDir);
+    const agentAlive = (name: string): boolean =>
+      isSafeAgentName(name) && fs.existsSync(getAgentMetaPath(name));
     if (intent.action === "link") {
-      await ensureEdgePresent(intent.agentName, intent.projectDir, intent.targets, fixed);
+      // Re-enforce the Roster guard persisted with the intent: a crash
+      // between intent write and commit must not silently extend a
+      // non-empty roster without explicit extension consent. Without
+      // consent the partial edge is removed (pre-operation state), never
+      // rolled forward.
+      const guard = intent.options?.guardRoster;
+      if (guard != null && typeof guard === "object") {
+        let currentRoster: string[] | null = null;
+        try {
+          currentRoster = (await projectVault.getProjectConfig(canonicalDir)).linkedAgents;
+        } catch (err) {
+          if (!(err instanceof CorruptStoreError)) throw err;
+          // Unknown roster: fail closed, never treat as empty. Keep the
+          // evidence for manual triage instead of rolling forward blind.
+          fixed.push(
+            `Interrupted link of "${intent.agentName}" in ${intent.projectDir} left pending: ` +
+              `Project Config unreadable, roster unknown; manual triage required.`,
+          );
+          return { fixed, before, after: await checkLinkGraph(options) };
+        }
+        // Judge the pre-operation roster, not the partially written one:
+        // the crashed operation may already have listed the agent. Consent
+        // is required when OTHER agents were already present, unless this
+        // was an idempotent relink of an existing member.
+        const wasMember = guard.wasMember === true;
+        const others = currentRoster.filter((a) => a !== intent.agentName);
+        if (!wasMember && others.length > 0 && guard.extendRoster !== true) {
+          await ensureEdgeRemoved(
+            intent.agentName,
+            canonicalDir,
+            intent.targets,
+            fixed,
+            intent.options ?? {},
+          );
+          await clearLinkIntent();
+          fixed.push(
+            `Interrupted link of "${intent.agentName}" in ${intent.projectDir} was not completed: ` +
+              `extending the non-empty roster requires extendRoster consent (guard re-enforced on replay).`,
+          );
+        } else if (!agentAlive(intent.agentName)) {
+          await ensureEdgeRemoved(
+            intent.agentName,
+            canonicalDir,
+            intent.targets,
+            fixed,
+            intent.options ?? {},
+          );
+          await clearLinkIntent();
+          fixed.push(
+            `Interrupted link of "${intent.agentName}" in ${intent.projectDir} was not completed: ` +
+              `agent no longer exists (not resurrected).`,
+          );
+        } else {
+          await ensureEdgePresent(intent.agentName, canonicalDir, intent.targets, fixed);
+          await clearLinkIntent();
+          fixed.push(
+            `Completed the interrupted ${intent.action} of "${intent.agentName}" in ${intent.projectDir}.`,
+          );
+        }
+      } else if (!agentAlive(intent.agentName)) {
+        await ensureEdgeRemoved(
+          intent.agentName,
+          canonicalDir,
+          intent.targets,
+          fixed,
+          intent.options ?? {},
+        );
+        await clearLinkIntent();
+        fixed.push(
+          `Interrupted link of "${intent.agentName}" in ${intent.projectDir} was not completed: ` +
+            `agent no longer exists (not resurrected).`,
+        );
+      } else {
+        await ensureEdgePresent(intent.agentName, canonicalDir, intent.targets, fixed);
+        await clearLinkIntent();
+        fixed.push(
+          `Completed the interrupted ${intent.action} of "${intent.agentName}" in ${intent.projectDir}.`,
+        );
+      }
     } else {
       await ensureEdgeRemoved(
         intent.agentName,
@@ -592,11 +675,11 @@ export async function repairLinkGraphLocked(
         fixed,
         intent.options ?? {},
       );
+      await clearLinkIntent();
+      fixed.push(
+        `Completed the interrupted ${intent.action} of "${intent.agentName}" in ${intent.projectDir}.`,
+      );
     }
-    await clearLinkIntent();
-    fixed.push(
-      `Completed the interrupted ${intent.action} of "${intent.agentName}" in ${intent.projectDir}.`,
-    );
   }
 
   // Converge every edge the stores claim from either side. An edge survives

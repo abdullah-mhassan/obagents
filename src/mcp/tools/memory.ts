@@ -64,7 +64,11 @@ export function registerMemoryTools(
       runId: z.string().optional(),
       metadata: z.string().optional(),
     },
-    withAgentContext(agentName, "update_state", options, async ({ type, summary, rawText, supersedes, project, userId, runId, metadata }, store, servedProject, resolvedAgent) => {
+    withAgentContext(agentName, "update_state", options, async ({ type, summary, rawText, supersedes, userId, runId, metadata }, store, servedProject, resolvedAgent) => {
+      // Project scope is the effective Project (per-call override folded in
+      // by withAgentContext, canonicalized): handlers never read a raw
+      // `project` arg directly, so scoping and the roster guard agree.
+      const project = servedProject;
       if (rawText !== undefined) {
         if (type !== undefined || summary !== undefined) {
           throw new Error(
@@ -77,7 +81,7 @@ export function registerMemoryTools(
           );
         }
         return proposeAndRecord(resolvedAgent, rawText as string, {
-          project: project ?? servedProject,
+          project,
           store,
           userId,
           runId,
@@ -107,7 +111,7 @@ export function registerMemoryTools(
       }
 
       return recordMemoryEntry(resolvedAgent, type, summary, {
-        project: project ?? servedProject,
+        project,
         supersedes,
         store,
         userId,
