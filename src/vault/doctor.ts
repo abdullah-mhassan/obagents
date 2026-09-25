@@ -1,5 +1,5 @@
 import { readdir } from "node:fs/promises";
-import { getAgentDir, getAgentsDir, getRegistryPath } from "../utils/paths.js";
+import { getAgentDir, getAgentsDir, getRegistryPath, isSafeAgentName } from "../utils/paths.js";
 import { fs } from "../utils/fs.js";
 import { CorruptStoreError } from "../utils/errors.js";
 import { type SupportedTarget } from "../utils/constants.js";
@@ -67,6 +67,8 @@ interface StoreSnapshot {
   registry: AgentsRegistry | null;
   projects: Map<string, ProjectConfig>;
   corruptPaths: Set<string>;
+  /** Registry keys, directory names, or Roster entries that fail the Agent-name predicate. */
+  invalidNames: Set<string>;
   intent: LinkIntent | null;
   corruptJournalPath: string | null;
 }
@@ -128,6 +130,16 @@ async function loadSnapshot(seedProjectDir?: string): Promise<StoreSnapshot> {
   }
 
   const agentDirs = await scanAgentDirs();
+  // A directory whose name fails the Agent-name predicate owns no usable
+  // vault state (every vault path join rejects it): treat it as an invalid
+  // name, never as a known agent.
+  const invalidNames = new Set<string>();
+  for (const entry of [...agentDirs]) {
+    if (!isSafeAgentName(entry)) {
+      agentDirs.delete(entry);
+      invalidNames.add(entry);
+    }
+  }
   const names = new Set<string>([
     ...agentDirs,
     ...Object.keys(registry?.agents ?? {}),
@@ -145,6 +157,13 @@ async function loadSnapshot(seedProjectDir?: string): Promise<StoreSnapshot> {
 
   const readMeta = async (name: string): Promise<void> => {
     if (metas.has(name)) return;
+    // A poisoned Registry key or Roster entry must not reach the storage
+    // guard: record it as invalid and keep the snapshot load going.
+    if (!isSafeAgentName(name)) {
+      metas.set(name, undefined);
+      invalidNames.add(name);
+      return;
+    }
     try {
       const meta = await getAgentMeta(name);
       metas.set(name, meta);
@@ -206,6 +225,7 @@ async function loadSnapshot(seedProjectDir?: string): Promise<StoreSnapshot> {
     registry,
     projects,
     corruptPaths,
+    invalidNames,
     intent,
     corruptJournalPath,
   };
@@ -215,6 +235,11 @@ function isAgentKnown(
   snapshot: StoreSnapshot,
   name: string,
 ): boolean {
+  // Invalid names own no vault state by definition (see loadSnapshot): they
+  // are reported as corrupt and dropped, never resurrected or matched.
+  if (!isSafeAgentName(name)) {
+    return false;
+  }
   return (
     snapshot.agentDirs.has(name) ||
     (snapshot.metas.get(name) ?? null) !== null ||
@@ -251,6 +276,14 @@ function deriveFindings(snapshot: StoreSnapshot): DoctorFinding[] {
       message:
         `Store at ${path} does not parse. ` +
         `Move it aside and retry; no repair will overwrite it.`,
+    });
+  }
+  for (const name of snapshot.invalidNames) {
+    findings.push({
+      kind: "corrupt-store",
+      message:
+        `Agent name "${name}" is not a valid agent name. ` +
+        `It is treated as missing: no metadata is loaded for it, and repair drops its Registry and Roster entries instead of resurrecting them.`,
     });
   }
 
@@ -371,6 +404,13 @@ async function ensureEdgePresent(
   targets: string[],
   fixed: string[],
 ): Promise<void> {
+  // An invalid name owns no writable metadata: report and skip instead of
+  // aborting the repair (or resurrecting the edge). The dangling-entry and
+  // Registry passes below drop its listings.
+  if (!isSafeAgentName(agent)) {
+    fixed.push(`Skipped "${agent}" in ${projectDir}: not a valid agent name (treated as missing).`);
+    return;
+  }
   try {
     const project = await projectVault.getProjectConfig(projectDir);
     if (!project.linkedAgents.includes(agent)) {
@@ -432,6 +472,11 @@ async function ensureEdgeRemoved(
   fixed: string[],
   options: LinkIntentOptions = {},
 ): Promise<void> {
+  // Same invalid-name rule as ensureEdgePresent: skip, never abort.
+  if (!isSafeAgentName(agent)) {
+    fixed.push(`Skipped "${agent}" in ${projectDir}: not a valid agent name (treated as missing).`);
+    return;
+  }
   let meta: AgentMeta | null;
   try {
     meta = await getAgentMeta(agent);
@@ -664,6 +709,14 @@ export async function repairLinkGraphLocked(
       }
     }
     for (const name of Object.keys(desired.agents)) {
+      // Invalid Registry entries own no vault state: drop them instead of
+      // leaving an orphan no repair can converge.
+      if (!isSafeAgentName(name)) {
+        delete desired.agents[name];
+        registryChanged = true;
+        registryMessages.push(`Registry drops its invalid entry for "${name}".`);
+        continue;
+      }
       const meta = converged.metas.get(name);
       if (meta !== undefined && meta !== null) continue; // Healthy.
       if (meta === undefined) continue; // Corrupt: reported, untouched.

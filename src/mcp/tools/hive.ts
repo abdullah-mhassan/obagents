@@ -5,7 +5,7 @@ import { agentExists, createAgent, validateAgentName } from "../../vault/agent.j
 import { compileAgentContext } from "../../vault/compiler.js";
 import { vaultSync, vaultSyncEngine } from "../../vault/sync.js";
 import { CONSOLIDATION_TARGETS, consolidateCoreFile } from "../../memory/consolidation.js";
-import { normalizeProjectPath } from "../../vault/project.js";
+import { normalizeProjectOption, resolveCanonicalProjectDir, resolveHiveProjectDir } from "../../vault/project.js";
 import { errorResult, jsonResult, logToolCall, messageOf, optionalBoolean, type RegisterToolsOptions } from "./utils.js";
 import { CORE_TARGETS } from "../../utils/constants.js";
 
@@ -70,7 +70,10 @@ async function resolveProjectDirAndCheckRoster(
   options: RegisterToolsOptions,
 ): Promise<{ projectDir: string | undefined; error?: string }> {
   if (options.resolveGateway) {
-    const projectDir = (await options.resolveGateway({ project: projectParam })).projectDir;
+    const raw = (await options.resolveGateway({ project: projectParam })).projectDir;
+    // Canonical identity for messaging and enforcement alike: a subdirectory
+    // spelling must check the ancestor root's roster, not an empty subdir one.
+    const projectDir = resolveCanonicalProjectDir(raw);
     const roster = await vaultSyncEngine.getAgentsForProject(projectDir);
     if (!roster.includes(agent)) {
       return {
@@ -85,15 +88,22 @@ async function resolveProjectDirAndCheckRoster(
   // The roster still applies: a populated roster that does not list the agent
   // rejects, exactly like the gateway branch. Bootstrap (empty roster) and
   // re-linking a member stay open.
-  const projectDir = projectParam ? normalizeProjectPath(projectParam) : options.projectDir;
+  //
+  // One shared normalization helper with `link_agent` below: the explicit
+  // project and the server default are normalized symmetrically, then
+  // resolved to the canonical identity so the roster check and every audit
+  // tag agree with link enforcement.
+  const projectDir = normalizeProjectOption(projectParam, options.projectDir);
   if (projectDir) {
-    const roster = await vaultSyncEngine.getAgentsForProject(projectDir);
+    const canonical = resolveCanonicalProjectDir(projectDir);
+    const roster = await vaultSyncEngine.getAgentsForProject(canonical);
     if (roster.length > 0 && !roster.includes(agent)) {
       return {
-        projectDir,
-        error: `Agent "${agent}" is not linked to project "${projectDir}". Linked agents: ${roster.join(", ")}`,
+        projectDir: canonical,
+        error: `Agent "${agent}" is not linked to project "${canonical}". Linked agents: ${roster.join(", ")}`,
       };
     }
+    return { projectDir: canonical };
   }
   return { projectDir };
 }
@@ -134,24 +144,27 @@ export function registerHiveTools(
         let projectDir: string | undefined;
         if (options.resolveGateway) {
           // The gateway owns containment: it canonicalizes (symlink-resolving)
-          // before checking the startup tree, so pass the raw path through.
+          // before checking the startup tree, so pass the raw path through,
+          // then converge on the canonical identity for the guard below.
           const resolved = await options.resolveGateway({ project: projectPath, allowEmptyRoster: true });
-          projectDir = resolved.projectDir;
+          projectDir = resolveCanonicalProjectDir(resolved.projectDir);
         } else {
-          projectDir = projectPath ? normalizeProjectPath(projectPath) : options.projectDir ? normalizeProjectPath(options.projectDir) : undefined;
+          projectDir = resolveHiveProjectDir(projectPath, options.projectDir);
         }
 
         // Roster guard: pulling an unrelated agent into a populated roster
         // would grant its memory to another project via consult/read_state.
         // Bootstrap (empty roster) and re-linking a member stay open;
         // extending the roster needs the explicit extendRoster flag.
-        // Resolve the effective directory BEFORE the guard: linkAgent falls
-        // back to the server cwd when projectDir is undefined, so an omitted
-        // projectPath must check the same directory linkAgent will use.
+        // `projectDir` is already the canonical identity (ancestor root), so
+        // this pre-check, its message, and the enforced link below all agree:
+        // linkAgent falls back to the server cwd only when both the explicit
+        // project and the server default are absent, which
+        // `resolveHiveProjectDir` already covered.
         // The pre-check throws early with a clear message; the same rule is
         // re-enforced inside the link-graph lock (guardRoster) so concurrent
         // bootstraps cannot both slip through the check-then-act window.
-        const effectiveDir = projectDir ?? normalizeProjectPath(process.cwd());
+        const effectiveDir = projectDir;
         reportProject(effectiveDir);
         {
           const roster = await vaultSyncEngine.getAgentsForProject(effectiveDir);

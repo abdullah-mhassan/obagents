@@ -772,7 +772,13 @@ describe("consolidate_agent tool", () => {
     await vaultGraph.link(agent, ["generic"], startupProject);
     await vaultGraph.link(agent, ["generic"], subProject);
 
-    const memoryPath = getCoreFilePath(agent, "MEMORY.md", subProject);
+    // Canonical Project identity (shared Roster/Project helper): the subdir
+    // sits inside the linked startup root, which owns the only Project
+    // Config, so consolidation scopes to the ancestor root — never a
+    // duplicate subdir scope. Reads and writes therefore agree on one scope.
+    const { resolveCanonicalProjectDir } = await import("../../src/vault/project.js");
+    const memoryPath = getCoreFilePath(agent, "MEMORY.md", resolveCanonicalProjectDir(subProject));
+    expect(resolveCanonicalProjectDir(subProject)).toBe(startupProject);
     await mkdir(dirname(memoryPath), { recursive: true });
     await writeFile(memoryPath, "old sub memory", "utf8");
 

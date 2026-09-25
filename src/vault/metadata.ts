@@ -1,4 +1,4 @@
-import { getAgentDir, getAgentMetaPath } from "../utils/paths.js";
+import { getAgentDir, getAgentMetaPath, isSafeAgentName } from "../utils/paths.js";
 import { fs, writeJsonAtomic } from "../utils/fs.js";
 import { normalizeProjectPath } from "./project.js";
 import { type SupportedTarget } from "../utils/constants.js";
@@ -99,6 +99,13 @@ function parseAgentMeta(name: string, parsed: Record<string, unknown>): AgentMet
 }
 
 export async function getAgentMeta(name: string): Promise<AgentMeta | null> {
+  // An invalid or poisoned name owns no readable metadata: report it as
+  // missing (null) so listing, doctor, and sync skip it instead of aborting
+  // on the storage guard. Write paths (`updateAgentMeta`,
+  // `initializeAgentMeta`) still reach `getAgentDir` and throw loudly.
+  if (!isSafeAgentName(name)) {
+    return null;
+  }
   const path = getAgentMetaPath(name);
   if (!fs.existsSync(path)) {
     return null;
@@ -119,6 +126,9 @@ export async function getAgentMeta(name: string): Promise<AgentMeta | null> {
 export async function migrateAgentMeta(
   name: string,
 ): Promise<{ meta: AgentMeta | null; warnings: string[] }> {
+  if (!isSafeAgentName(name)) {
+    return { meta: null, warnings: [] };
+  }
   const path = getAgentMetaPath(name);
   if (!fs.existsSync(path)) {
     return { meta: null, warnings: [] };

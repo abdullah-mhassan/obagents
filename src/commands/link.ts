@@ -55,6 +55,9 @@ export function createLinkCommand(): Command {
     .option("--replace", "Replace existing target set instead of unioning.", false)
     .action(
       runCommand(async (providedAgent: string | undefined, options: { target?: string | string[]; project?: string; dryRun?: boolean; force?: boolean; replace?: boolean }) => {
+        if (options.project !== undefined && options.project.trim() === "") {
+          fail("--project must not be empty.");
+        }
         const agent = sanitizeName(providedAgent ?? (await selectAgent("Select an agent to link:")));
 
         let targets = parseTargetOption(options.target);

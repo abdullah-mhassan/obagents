@@ -27,6 +27,9 @@ export function createUnlinkCommand(): Command {
     .option("--dry-run", "Show what would be cleaned without making changes.", false)
     .action(
       runCommand(async (providedAgent: string | undefined, options: { target?: string | string[]; all?: boolean; dryRun?: boolean; project?: string }) => {
+        if (options.project !== undefined && options.project.trim() === "") {
+          fail("--project must not be empty.");
+        }
         const agent = sanitizeName(providedAgent ?? (await selectAgent("Select an agent to unlink:")));
 
         const parsedTargets = parseTargetOption(options.target, listUnlinkTargets());

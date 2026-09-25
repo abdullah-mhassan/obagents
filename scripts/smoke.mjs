@@ -3,39 +3,38 @@
 // disposable temp dir. A vault resolving to the real ~/.obagents is refused
 // outright — the run never deletes a vault it did not create.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalizePath } from "../src/utils/canonicalize-path.mjs";
+import { checkForeignVault } from "./lib/vault-guard.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(repoRoot, "dist", "cli.js");
 const realVaultRoot = join(homedir(), ".obagents");
 const envVault = process.env.OBAGENTS_VAULT_DIR;
-// A vault resolving to the real ~/.obagents is refused outright (R10): the
-// smoke run must never delete a vault it did not create, so there is no
-// backup/restore path and nothing to validate — it exits before touching disk.
-// Both sides are canonicalized (symlinks, /private aliases, `.`/`..`
-// segments) so a symlinked alias of the real vault cannot bypass the refusal.
-const canonPath = (p) => {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
+// A vault resolving to the real ~/.obagents (or anything inside it) is
+// refused outright (R10): the smoke run must never delete a vault it did not
+// create, so there is no backup/restore path and nothing to validate — it
+// exits before touching disk. Both sides are canonicalized with the same
+// helper the runtime resolver uses (symlinks, /private aliases, `.`/`..`
+// segments, not-yet-created leaves via their nearest existing parent), so a
+// symlinked alias — or a missing leaf inside the real vault — cannot bypass
+// the refusal. Any foreign vault holding a Registry or remnant state is
+// refused the same way, and unreadable shapes (ENOTDIR/EACCES) become a
+// friendly refusal instead of a crash. See scripts/lib/vault-guard.mjs.
+if (envVault) {
+  const decision = checkForeignVault(envVault, realVaultRoot);
+  if (!decision.allowed) {
+    console.error(decision.reason);
+    process.exit(1);
   }
-};
-const isRealVault = !!envVault && canonPath(envVault) === canonPath(realVaultRoot);
-if (isRealVault) {
-  console.error(
-    `smoke: refusing to run against the real vault ${realVaultRoot} ` +
-      `(OBAGENTS_VAULT_DIR points at it). Unset OBAGENTS_VAULT_DIR or point it at a throwaway directory.`,
-  );
-  process.exit(1);
 }
 // Only a vault path this run created (the default temp dir) is removed
 // afterwards; a caller-supplied OBAGENTS_VAULT_DIR is left alone.
 const ownsVault = !envVault;
-const vaultRoot = envVault ? resolve(envVault) : join(tmpdir(), `smoke-vault-${Date.now()}`);
+const vaultRoot = envVault ? canonicalizePath(envVault) : join(tmpdir(), `smoke-vault-${Date.now()}`);
 const stamp = `smoke-${Date.now()}`;
 const rawTemplateDir = join(tmpdir(), `smoke-template-${stamp}`);
 const rawProjectDir = join(tmpdir(), `smoke-project-${stamp}`);
@@ -49,14 +48,15 @@ let projectDir = rawProjectDir;
 
 // Removal is restricted to directories this run created under the OS temp
 // dir: a stray OBAGENTS_VAULT_DIR or signal-time path can never widen into a
-// foreign delete. Canonicalized (macOS /var -> /private/var aliases) so the
-// prefix check cannot mismatch the realpath'd fixture dirs and leak them.
-const tmpRoot = canonPath(tmpdir()) + sep;
+// foreign delete. Canonicalized with the runtime helper (macOS /var ->
+// /private/var aliases) so the prefix check cannot mismatch the realpath'd
+// fixture dirs and leak them.
+const tmpRoot = canonicalizePath(tmpdir()) + sep;
 function safeRm(dir) {
   if (!dir) return;
   let resolved;
   try {
-    resolved = canonPath(dir);
+    resolved = canonicalizePath(dir);
   } catch {
     return;
   }
@@ -118,16 +118,10 @@ try {
   }
 
   // --- vault setup: only throwaway locations are ever created ---
-  // A caller-supplied vault that already holds agents is refused: fixtures
-  // would otherwise pollute/overwrite it with no backup and no cleanup.
-  if (!ownsVault) {
-    const agentsDir = join(vaultRoot, "agents");
-    if (existsSync(agentsDir) && readdirSync(agentsDir).length > 0) {
-      throw new Error(
-        `smoke: refusing to use non-empty vault ${vaultRoot} (OBAGENTS_VAULT_DIR points at existing agents). Point it at an empty or throwaway directory.`,
-      );
-    }
-  }
+  // A caller-supplied vault that already holds a Registry, agents, or any
+  // remnant state is refused by the guard above; an empty one is created
+  // here. (The guard runs before any disk touch, so this only ever creates
+  // the default temp vault or an empty foreign directory.)
   mkdirSync(vaultRoot, { recursive: true });
   mkdirSync(smokeHome, { recursive: true });
 

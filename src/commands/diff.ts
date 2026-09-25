@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { diffProject, fixDrift } from "../linker/diff.js";
 import { logger } from "../utils/logger.js";
-import { runCommand } from "./runner.js";
+import { runCommand, fail } from "./runner.js";
 
 export function createDiffCommand(): Command {
   const command = new Command("diff");
@@ -16,6 +16,9 @@ export function createDiffCommand(): Command {
     .option("--fix", "Re-link any drifted or missing targets to bring them back in sync. No-op when everything is already in sync.", false)
     .action(
       runCommand(async (options: { project?: string; fix?: boolean }) => {
+        if (options.project !== undefined && options.project.trim() === "") {
+          fail("--project must not be empty.");
+        }
         const { projectDir, targets, rosterAgents } = await diffProject(options.project);
 
         if (targets.length === 0) {

@@ -1,9 +1,9 @@
-import { getAgentDir, getAgentsDir } from "../utils/paths.js";
+import { getAgentDir, getAgentsDir, isSafeAgentName } from "../utils/paths.js";
 import { readRegistry } from "./registry.js";
 import { getAgentMeta, type AgentMeta } from "./metadata.js";
 import { writeCoreTo } from "./triad.js";
 import { fs } from "../utils/fs.js";
-import { NAME_PATTERN, MAX_AGENTS, SANITIZE_PATTERN } from "../utils/constants.js";
+import { MAX_AGENTS, SANITIZE_PATTERN } from "../utils/constants.js";
 import { vaultGraph } from "./link-graph.js";
 import { targetAdapterEngine } from "../linker/engine.js";
 import { logger } from "../utils/logger.js";
@@ -204,8 +204,13 @@ export function validateAgentName(rawName: string): string {
     throw new Error(`Invalid agent name "${rawName}": path traversal characters are not allowed.`);
   }
   const normalized = normalizeAgentName(rawName);
-  if (!normalized || !NAME_PATTERN.test(normalized)) {
-    throw new Error(`Invalid agent name "${rawName}": name contains no valid characters.`);
+  // Aligned with the storage guard (`isSafeAgentName`): every name that
+  // passes creation must also pass `getAgentDir`, so creation can never mint
+  // a name that later crashes a vault path join.
+  if (!isSafeAgentName(normalized)) {
+    throw new Error(
+      `Invalid agent name "${rawName}": must start with a lowercase letter or digit, followed by [a-z0-9_-] (no path separators).`,
+    );
   }
   if (RESERVED_NAMES.has(normalized)) {
     throw new Error(`Invalid agent name "${rawName}": "${normalized}" is a reserved name.`);
@@ -214,5 +219,10 @@ export function validateAgentName(rawName: string): string {
 }
 
 export function agentExists(name: string): boolean {
+  // Boolean existence checks never throw: an invalid or poisoned name is
+  // simply missing, so listing, sync, and repair skip it instead of aborting.
+  if (!isSafeAgentName(name)) {
+    return false;
+  }
   return fs.existsSync(getAgentDir(name));
 }

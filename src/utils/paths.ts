@@ -8,6 +8,9 @@ import {
   AGENT_META_FILE,
   VAULT_DIR_NAME,
 } from "./constants.js";
+import { canonicalizePath } from "./canonicalize-path.mjs";
+
+export { canonicalizePath };
 
 export class PathResolver {
   private homeDirOverride: string | null = null;
@@ -175,17 +178,44 @@ export function getAgentsDir(): string {
   return join(getVaultRoot(), AGENTS_DIR_NAME);
 }
 
-const AGENT_DIR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const AGENT_DIR_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+
+const RESERVED_AGENT_NAMES = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "hasOwnProperty",
+  "toString",
+  "valueOf",
+]);
+
+/**
+ * The one Agent-name predicate for the whole Vault: creation validation
+ * (`validateAgentName`, after `@`-stripping/lowercasing/sanitizing), the
+ * storage guard (`assertSafeAgentName` below, reached via `getAgentDir`),
+ * and every boolean existence check (`agentExists`, Registry scans).
+ *
+ * Non-throwing by design: background paths (listing, doctor, sync) treat an
+ * invalid name as missing or corrupt and skip it instead of aborting the
+ * whole operation. Only explicit write paths throw, via the assert wrapper.
+ */
+export function isSafeAgentName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    AGENT_DIR_NAME_PATTERN.test(name) &&
+    !RESERVED_AGENT_NAMES.has(name)
+  );
+}
 
 /**
  * Guard every vault path join against directory escape: agent names reach
  * `join()` from CLI args, MCP tool params, and DB/API layers. `../` would
  * widen mkdir/write/rm into arbitrary directories.
  */
-function assertSafeAgentName(name: string): void {
-  if (!AGENT_DIR_NAME_PATTERN.test(name)) {
+export function assertSafeAgentName(name: unknown): asserts name is string {
+  if (!isSafeAgentName(name)) {
     throw new Error(
-      `Invalid agent name "${name}": must match [A-Za-z0-9_-]+ (no path separators).`,
+      `Invalid agent name "${name}": must start with a lowercase letter or digit, followed by [a-z0-9_-] (no path separators, no reserved names).`,
     );
   }
 }

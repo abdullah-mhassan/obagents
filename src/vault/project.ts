@@ -1,7 +1,7 @@
-import { join, resolve, dirname } from "node:path";
+import { join, dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { fs, writeJsonAtomic } from "../utils/fs.js";
-import { getAgentDir } from "../utils/paths.js";
+import { canonicalizePath, getAgentDir } from "../utils/paths.js";
 import { withFileLock } from "../utils/mutex.js";
 import { CorruptStoreError } from "../utils/errors.js";
 
@@ -18,17 +18,12 @@ export interface ProjectRef {
 
 const PROJECT_CONFIG_FILE = ".obagents-project.json";
 
-import { realpathSync } from "node:fs";
-
 export class ProjectVault {
   normalizeProjectPath(projectDir: string): string {
-    let resolved = resolve(projectDir);
-    try {
-      resolved = realpathSync(resolved);
-    } catch {
-      // Path may not exist yet or in virtual FS; resolve is sufficient fallback
-    }
-    resolved = resolved.replace(/\\/g, "/");
+    // One canonicalize-path helper for the whole Vault: realpath with a
+    // nearest-existing-parent fallback, so a not-yet-created leaf or a
+    // symlinked spelling converges on the same identity as the ancestor.
+    const resolved = canonicalizePath(projectDir).replace(/\\/g, "/");
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
   }
 
@@ -41,12 +36,7 @@ export class ProjectVault {
     // Canonicalize each level before the exists check: a symlinked subdir
     // must discover the realpath root instead of minting a duplicate
     // `.obagents-project.json` beside it.
-    let currentDir: string;
-    try {
-      currentDir = realpathSync(dir);
-    } catch {
-      currentDir = resolve(dir);
-    }
+    let currentDir = canonicalizePath(dir);
     while (true) {
       const jsonPath = join(currentDir, PROJECT_CONFIG_FILE);
       if (fs.existsSync(jsonPath)) {
@@ -81,24 +71,14 @@ export class ProjectVault {
     // the ancestor-root lookup; the graph, target writes, and MCP pins then
     // key on the same dir. Non-symlink paths are unaffected (realpath is
     // identity there).
-    let resolved: string;
-    try {
-      resolved = realpathSync(projectDir);
-    } catch {
-      resolved = resolve(projectDir);
-    }
+    const resolved = canonicalizePath(projectDir);
     return this.findProjectRoot(resolved) ?? resolved;
   }
 
   private getProjectConfigPath(projectDir: string): string {
     // Realpath-aware like findProjectRoot: a symlinked subdir must read the
     // root's config, not a phantom sibling.
-    let canonical: string;
-    try {
-      canonical = realpathSync(projectDir);
-    } catch {
-      canonical = resolve(projectDir);
-    }
+    const canonical = canonicalizePath(projectDir);
     const rootDir = this.findProjectRoot(canonical);
     return join(rootDir ?? canonical, PROJECT_CONFIG_FILE);
   }
@@ -204,6 +184,44 @@ export class ProjectVault {
 }
 
 export const projectVault = new ProjectVault();
+
+/**
+ * The one shared Roster/Project normalization helper for Hive entry points
+ * (MCP `link_agent` pre-check plus enforcement, and the roster-check path
+ * behind consolidate/load/consult).
+ *
+ * Both the per-call project and the server default go through the same
+ * normalization, so downstream callers never receive an unnormalized
+ * spelling with relative segments or symlink variants. An empty or
+ * whitespace-only explicit project falls back to the server default instead
+ * of silently coercing to the process working directory.
+ */
+export function normalizeProjectOption(
+  explicit?: string,
+  serverDefault?: string,
+): string | undefined {
+  if (explicit !== undefined && explicit.trim() !== "") {
+    return projectVault.normalizeProjectPath(explicit);
+  }
+  if (serverDefault !== undefined && serverDefault.trim() !== "") {
+    return projectVault.normalizeProjectPath(serverDefault);
+  }
+  return undefined;
+}
+
+/**
+ * The effective Project directory for a Hive action: symmetric
+ * normalization (see `normalizeProjectOption`), falling back to the process
+ * working directory, resolved through the canonical Project resolver. Hive
+ * pre-check messages and audit tags report this identity, and link
+ * enforcement keys on it, so the two can never disagree (no subdirectory
+ * spelling in messages while enforcement runs on the ancestor root).
+ */
+export function resolveHiveProjectDir(explicit?: string, serverDefault?: string): string {
+  const normalized =
+    normalizeProjectOption(explicit, serverDefault) ?? projectVault.normalizeProjectPath(process.cwd());
+  return projectVault.resolveCanonicalProjectDir(normalized);
+}
 
 // Backward-compatible function exports delegating to projectVault singleton
 export function normalizeProjectPath(projectDir: string): string {
