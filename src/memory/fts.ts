@@ -1,6 +1,6 @@
 import type { DatabaseType } from "./db.js";
 import type { Episode, MirroredInProse } from "./schema.js";
-import { decodeProjectTag, projectHashForScope, toScope } from "./project-tag.js";
+import { decodeProjectTag, escapeLike, projectHashForScope, toScope } from "./project-tag.js";
 import { kickOpportunisticBackfill, scopedNeutralClause, scopedStrictClause } from "./backfill.js";
 import {
   normalizeMetadata,
@@ -83,7 +83,7 @@ export function addEpisode(db: DatabaseType, input: AddEpisodeInput): Episode {
   const decoded = decodeProjectTag(tags);
   const entryType = input.entryType ?? decoded.type;
   const scope = input.project ?? decoded.scope;
-  const projectHash = scope == null ? null : projectHashForScope(scope);
+  const projectHash = scope === null || scope === undefined ? null : projectHashForScope(scope);
   const info = db
     .prepare(
       "INSERT INTO episodes (agent_name, source, content, tags, supersedes, user_id, run_id, metadata, mirrored_in_prose, entry_type, project_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -117,7 +117,7 @@ export function addEpisode(db: DatabaseType, input: AddEpisodeInput): Episode {
 }
 
 function mirrorEpisode(db: DatabaseType, agentName: string, row: Episode): void {
-  if (db.name === ":memory:") return;
+  if (db.name === ":memory:" || db.name === "") return;
   try {
     appendEpisodeToJsonl(agentName, row);
   } catch (error) {
@@ -155,8 +155,11 @@ export function findMemoryEpisodeByContent(
   let typeClause = "";
   const typeParams: string[] = [];
   if (type) {
-    typeClause = "AND (e.tags = ? OR e.tags LIKE ? OR e.tags LIKE ? OR e.tags LIKE ?)";
-    typeParams.push(type, `${type},%`, `%,${type}`, `%,${type},%`);
+    // Escape LIKE wildcards so a crafted `type` cannot widen the dedup match.
+    const escapedType = escapeLike(type);
+    const esc = "ESCAPE '\\'";
+    typeClause = `AND (e.tags = ? OR e.tags LIKE ? ${esc} OR e.tags LIKE ? ${esc} OR e.tags LIKE ? ${esc})`;
+    typeParams.push(type, `${escapedType},%`, `%,${escapedType}`, `%,${escapedType},%`);
   }
   return db
     .prepare(

@@ -96,13 +96,35 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
         mcpStatus = "missing";
         mcpDiff = `MCP server "${expectedMcp.name}" configuration file missing at ${configPath}`;
       } else {
-        const raw = await fs.readFile(configPath, "utf8");
+        let raw: string;
+        try {
+          raw = await fs.readFile(configPath, "utf8");
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          targets.push({
+            key,
+            name: mapperName,
+            filePath,
+            status: "drifted",
+            diff: `MCP configuration file at ${configPath} is unreadable: ${errMsg}`,
+          });
+          continue;
+        }
         let parsedConfig: Record<string, unknown>;
         try {
           parsedConfig = parseJsonc(raw);
         } catch (err: unknown) {
+          // One corrupt config must not abort the whole project diff: report
+          // this target as drifted with the parse error attached.
           const errMsg = err instanceof Error ? err.message : String(err);
-          throw new Error(`Failed to parse MCP configuration file at ${configPath}: ${errMsg}`);
+          targets.push({
+            key,
+            name: mapperName,
+            filePath,
+            status: "drifted",
+            diff: `MCP configuration file at ${configPath} failed to parse: ${errMsg}`,
+          });
+          continue;
         }
 
         const checkResult = checkMcpRegistration(

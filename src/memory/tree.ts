@@ -35,12 +35,15 @@ export function generateMemoryTree(
       runId: options.runId,
     });
 
-    // 1. Skills (Global Scope: listed in every tree regardless of project)
+    // 1. Skills (Global Scope: listed in every tree regardless of project).
+    // Concrete project-tagged skill rows (e.g. `skill,/projects/a`) still
+    // belong to their scope: apply the same project/user/run clauses so one
+    // project's skills never leak into another project's tree.
     const skills = db
       .prepare(
-        `SELECT * FROM episodes WHERE agent_name = ? AND source = 'skill' ORDER BY id ASC`,
+        `SELECT * FROM episodes WHERE agent_name = ? AND source = 'skill' ${projectClause} ${scopeClause} ORDER BY id ASC`,
       )
-      .all(agentName) as Episode[];
+      .all(agentName, ...projectParams, ...scopeParams) as Episode[];
 
     // 2. Active Knowledge (memory source, excluding superseded entries)
     // Archival-covered rows are historical the moment a consolidation covers

@@ -5,15 +5,18 @@ import { installGateway, uninstallGateway, getGatewayStatus } from "../linker/ga
 
 export function createGatewayCommand(): Command {
   const gateway = new Command("gateway")
-    .description("Manage global MCP registration for OB Agents Gateway.");
+    .description("Manage per-project MCP registration for the OB Agents Gateway.");
 
   gateway
     .command("install")
-    .description("Ensure user-level MCP entries across all global-capable tools.")
+    .description("Ensure per-project MCP entries (obagents-<hash> pinned with serve --project <dir>) across all global-capable tools.")
     .option("--dry-run", "Show what would be installed without making changes.", false)
     .option("-p, --project <path>", "Project directory to register (defaults to the current directory). Each project owns its own per-project entry.")
     .action(
       runCommand(async (options: { dryRun?: boolean; project?: string }) => {
+        if (options.project !== undefined && options.project.trim() === "") {
+          fail("--project must not be empty.");
+        }
         const { installed, errors } = await installGateway({ dryRun: options.dryRun, projectDir: options.project });
         for (const target of installed) {
           if (options.dryRun) {
@@ -37,6 +40,9 @@ export function createGatewayCommand(): Command {
     .option("-p, --project <path>", "Project directory to inspect for project-only tools.")
     .action(
       runCommand(async (options: { project?: string }) => {
+        if (options.project !== undefined && options.project.trim() === "") {
+          fail("--project must not be empty.");
+        }
         const items = await getGatewayStatus(options.project);
         for (const item of items) {
           const scopeLabel = item.global ? "global" : "project";
@@ -51,11 +57,14 @@ export function createGatewayCommand(): Command {
 
   gateway
     .command("uninstall")
-    .description("Remove user-level MCP entries across all global-capable tools.")
+    .description("Remove per-project MCP entries (obagents-<hash>) across all global-capable tools.")
     .option("--dry-run", "Show what would be uninstalled without making changes.", false)
     .option("-p, --project <path>", "Project directory to unregister (defaults to the current directory).")
     .action(
       runCommand(async (options: { dryRun?: boolean; project?: string }) => {
+        if (options.project !== undefined && options.project.trim() === "") {
+          fail("--project must not be empty.");
+        }
         const { uninstalled, errors } = await uninstallGateway({ dryRun: options.dryRun, projectDir: options.project });
         for (const target of uninstalled) {
           if (options.dryRun) {

@@ -210,8 +210,8 @@ describe("link-graph transactions and repair", () => {
     ).rejects.toThrow(/doctor --fix/);
     spy.mockRestore();
 
-    // The concurrent writer's edge survived our rollback instead of being
-    // last-writer-wins overwritten.
+    // The concurrent writer's roster entry survived our rollback instead of
+    // being last-writer-wins overwritten.
     expect(await vaultGraph.getAgentsForProject(projectDir)).toContain("ada");
 
     const before = await doctor.checkLinkGraph({ projectDir });
@@ -219,9 +219,14 @@ describe("link-graph transactions and repair", () => {
 
     const repair = await doctor.repairLinkGraph({ projectDir });
     expect(repair.after.clean).toBe(true);
-    expect(await vaultGraph.getAgentsForProject(projectDir)).toEqual(
-      expect.arrayContaining(["odba", "ada"]),
-    );
+    // The interrupted link rolls forward from the intent record, so odba keeps
+    // both targets. The concurrent writer's project-only listing names an
+    // agent with no agent-side edge and no recoverable targets: it is dropped
+    // (a hollow empty-target edge would pass the check while sync sees zero
+    // targets) instead of resurrected, so the operator re-links ada
+    // explicitly.
+    expect(await vaultGraph.getAgentsForProject(projectDir)).toEqual(["odba"]);
+    expect(await vaultGraph.getAgentsForProject(projectDir)).not.toContain("ada");
     expect(await vaultGraph.getTargetsForAgent("odba", projectDir)).toEqual(
       expect.arrayContaining(["cursor", "copilot"]),
     );

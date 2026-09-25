@@ -39,7 +39,6 @@ CLAUDE.md
 # CHANGELOG.md and CONTEXT.md are tracked as release history / domain model)
 PRODUCT.md
 DESIGN.md
-PRODUCT.md
 docs/*.md
 !docs/hive.md
 !docs/cli-reference.md

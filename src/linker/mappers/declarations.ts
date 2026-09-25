@@ -8,6 +8,7 @@ import { aiderDescriptor } from "./aider.js";
 import { codexMcpArgs, runCodexCapture } from "../codex-cli.js";
 
 import { parseJsonc, resolveBinaryCommand } from "../mcp.js";
+import { withFileLock } from "../../utils/mutex.js";
 import { getProjectMcpServerName, getProjectMcpServerArgs } from "../mcp-naming.js";
 import { parse as parseTree, modify, applyEdits } from "jsonc-parser";
 
@@ -25,8 +26,19 @@ async function patchClaudeContextPaths(
   dryRun?: boolean,
 ): Promise<void> {
   const settingsPath = getClaudeSettingsPath();
+  if (dryRun) {
+    // Preview path stays lock-free and side-effect-free (no lockfile
+    // writes): validate readability only.
+    if (!fs.existsSync(settingsPath)) return;
+    parseJsonc(await fs.readFile(settingsPath, "utf8"));
+    return;
+  }
+  // Serialize on the settings path itself: concurrent links share this global
+  // file across projects, and the link/unlink operation lock does not cover
+  // every flow that reaches here.
+  return withFileLock(settingsPath, async () => {
   if (!fs.existsSync(settingsPath)) {
-    if (action === "remove" || dryRun) return;
+    if (action === "remove") return;
     await fs.mkdir(dirname(settingsPath), { recursive: true });
     await fs.writeFile(settingsPath, JSON.stringify({ contextPaths: [filePath] }, null, 2) + "\n", "utf8");
     return;
@@ -35,8 +47,6 @@ async function patchClaudeContextPaths(
   const raw = await fs.readFile(settingsPath, "utf8");
   // Validate first: a corrupt settings file must never be overwritten.
   parseJsonc(raw);
-
-  if (dryRun) return;
 
   let edits: ReturnType<typeof modify>;
   if (action === "add") {
@@ -66,6 +76,7 @@ async function patchClaudeContextPaths(
   }
   const outputText = applyEdits(raw, edits);
   await fs.writeFile(settingsPath, outputText, "utf8");
+  });
 }
 
 const CURSOR_FRONTMATTER = `---
@@ -89,23 +100,48 @@ export async function runCodexMcp(
 /**
  * Remove one Codex MCP registration, treating "already absent" as success:
  * when `remove` fails, a follow-up `get` distinguishes a missing entry
- * (resolve cleanly) from a real removal failure (rethrow).
+ * (resolve cleanly) from a real removal failure (rethrow). A `get` that
+ * fails for infrastructure reasons (transient spawn error) must NOT mask the
+ * original removal failure — except a missing `codex` binary (ENOENT), where
+ * there is nothing this host can remove or verify: warn and continue so
+ * unlinking does not fail purely for lacking an external CLI.
  */
 export async function removeCodexRegistration(serverName: string, projectDir: string): Promise<void> {
+  let removeError: unknown;
   try {
     const args = await codexMcpArgs(["mcp", "remove", serverName], projectDir);
     await runCodexMcp(args, projectDir);
+    return;
   } catch (err) {
-    try {
-      const getArgs = await codexMcpArgs(["mcp", "get", serverName], projectDir);
-      await runCodexMcp(getArgs, projectDir);
-    } catch {
+    removeError = err;
+  }
+  const message = removeError instanceof Error ? removeError.message : String(removeError);
+  if (/ENOENT/.test(message)) {
+    logger.warning(`Codex CLI not available; skipping removal of "${serverName}".`);
+    return;
+  }
+  try {
+    const getArgs = await codexMcpArgs(["mcp", "get", serverName], projectDir);
+    await runCodexMcp(getArgs, projectDir);
+  } catch (getErr) {
+    const getMsg = getErr instanceof Error ? getErr.message : String(getErr);
+    // Only an absence-shaped `get` failure means "already absent": `mcp get`
+    // reports a missing entry with negation phrasing ("No server ...", "not
+    // found", ...). Anything else (transient errors) leaves the removal
+    // outcome unknown, so surface the original removal error instead of a
+    // success.
+    if (/\bno\b|\bnot\b|missing|absent|unknown|does not exist/i.test(getMsg)) {
       return;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    logger.error(`Codex MCP removal failed: ${msg}`);
-    throw new Error(`Codex MCP removal failed: ${msg}`);
+    if (/ENOENT/.test(getMsg)) {
+      logger.warning(`Codex CLI not available; skipping removal of "${serverName}".`);
+      return;
+    }
+    logger.error(`Codex MCP removal failed: ${message}`);
+    throw new Error(`Codex MCP removal failed: ${message}`);
   }
+  logger.error(`Codex MCP removal failed: ${message}`);
+  throw new Error(`Codex MCP removal failed: ${message}`);
 }
 
 export const DESCRIPTORS: MapperDescriptor[] = [

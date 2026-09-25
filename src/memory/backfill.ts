@@ -45,16 +45,29 @@ export const BACKFILL_BATCH_SIZE = 1000;
 export const OPPORTUNISTIC_BACKFILL_BATCH_SIZE = 100;
 
 /**
- * Cached in-process completion verdicts, keyed by database handle. Only `true`
- * is cached permanently for that handle: new writes through this binary are
- * already dual-written, so no new unbackfilled rows appear in-process. A
- * reopened database re-probes via the cheap partial-index probe (never a
- * scan). Tests hand-craft mixed state on fresh in-memory handles, so no
- * cross-test staleness arises.
+ * Cached completion verdicts, keyed by database handle. Each entry carries
+ * the `PRAGMA data_version` it was taken at: the version bumps on every
+ * write transaction — including out-of-band ones from other connections,
+ * processes, or older binaries — so a stale `true` can never strand fresh
+ * unbackfilled rows behind the pure-hash fast path. Steady state still
+ * probes zero times (no writes ⇒ version stable ⇒ cache hit).
  */
-const completeCache = new WeakMap<DatabaseType, boolean>();
+const completeCache = new WeakMap<DatabaseType, { complete: boolean; dataVersion: number | null }>();
 /** Re-entrancy guard for opportunistic kicks (better-sqlite3 is synchronous). */
 let kickInProgress = false;
+
+/**
+ * Monotonic write counter for cache invalidation. Null when the pragma is
+ * unreadable (ancient SQLite); callers then fall back to caching `true` only.
+ */
+function readDataVersion(db: DatabaseType): number | null {
+  try {
+    const v = db.pragma("data_version", { simple: true }) as unknown;
+    return typeof v === "number" ? v : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface BackfillBatchResult {
   /** Rows visited in this batch (bounded by batchSize). */
@@ -118,7 +131,10 @@ function probeUnbackfilledExists(db: DatabaseType): boolean {
  * Shared remaining-work COUNT (tags-bearing rows with NULL entry type).
  * Single shape for the dry-run preview, the post-transaction recompute, and
  * the empty-batch branch. Rare-path cost is fine; dry-run callers stay
- * read-only (no `memory_meta` writes).
+ * read-only (no `memory_meta` writes). Returns -1 when the count query
+ * itself fails (missing table/columns on a pre-migration handle): unknown,
+ * never "none" — callers treat any nonzero value as incomplete so the count
+ * can never contradict the probe with a false "complete".
  */
 function countRemainingUnbackfilled(db: DatabaseType): number {
   try {
@@ -129,7 +145,7 @@ function countRemainingUnbackfilled(db: DatabaseType): number {
       .get() as { n: number };
     return row.n;
   } catch {
-    return 0;
+    return probeUnbackfilledExists(db) ? -1 : 0;
   }
 }
 
@@ -153,30 +169,32 @@ function buildHybridClause(
 }
 
 /**
- * Whether the typed-scope backfill is complete for this database. Cached: a
- * `true` verdict is cached permanently for that handle and never touches the
- * database again; on `false`, re-probe via the cheap partial-index probe each
- * call. Steady state still probes zero times once complete. The persisted
+ * Whether the typed-scope backfill is complete for this database. A cached
+ * verdict is reused only while `PRAGMA data_version` is unchanged since it
+ * was taken, so out-of-band unbackfilled rows (older binaries, another
+ * process, direct SQL on a second handle) invalidate the cache instead of
+ * stranding behind a stale `true`. Without a readable version only `true` is
+ * cached (writes through this binary are dual-written). The persisted
  * `memory_meta` flag is informational (written only by
- * runBackfillBatch/migrateNow); the probe is authoritative so out-of-band
- * unbackfilled rows (older binaries, test setup, another process completing
- * migration) never strand behind a stale flag. No writes here keeps dry-run
- * paths mutation-free.
+ * runBackfillBatch/migrateNow); the probe is authoritative. No writes here
+ * keeps dry-run paths mutation-free.
  *
  * Callers with uncached-false semantics stay correct: `scopedStrictClause`
  * re-probes per query while incomplete (one partial-index probe) and goes
- * pure-hash once cached-true; the opportunistic-kick guard (`=== true`)
- * returns early only when complete and otherwise runs a bounded batch; prune
- * dry-run paths only read (probe + COUNT), never write.
+ * pure-hash once cached-true; the opportunistic-kick guard returns early
+ * only when complete and otherwise runs a bounded batch; prune dry-run paths
+ * only read (probe + COUNT), never write.
  */
 export function isBackfillComplete(db: DatabaseType): boolean {
-  if (completeCache.get(db) === true) return true;
-  // Read-only verdict: cache only `true` permanently; on `false`, re-probe
-  // via the cheap partial-index probe each call so a long-lived handle
-  // observes another process completing migration. Steady state still probes
-  // zero times once complete.
+  const dv = readDataVersion(db);
+  const cached = completeCache.get(db);
+  if (cached !== undefined && (dv === null ? cached.complete : cached.dataVersion === dv)) {
+    return cached.complete;
+  }
   const complete = !probeUnbackfilledExists(db);
-  if (complete) completeCache.set(db, true);
+  if (dv !== null || complete) {
+    completeCache.set(db, { complete, dataVersion: dv });
+  }
   return complete;
 }
 
@@ -199,7 +217,7 @@ export interface BackfillPreview {
   updated: number;
   cursor: number;
   complete: boolean;
-  /** Unbackfilled rows remaining (tags-bearing rows with NULL entry type). */
+  /** Unbackfilled rows remaining; -1 means unknown (the count query failed). */
   remaining: number;
 }
 
@@ -230,7 +248,9 @@ export function runBackfillBatch(
       )
       .all(cursor, batchSize) as typeof rows;
   } catch {
-    return { processed: 0, updated: 0, cursor, complete: false, remaining: 0 };
+    // Unreadable batch query (pre-migration handle): incomplete, with an
+    // unknown remainder — never a false "0 remaining" alongside complete:false.
+    return { processed: 0, updated: 0, cursor, complete: false, remaining: -1 };
   }
   if (rows.length === 0) {
     const complete = !probeUnbackfilledExists(db);
@@ -240,7 +260,7 @@ export function runBackfillBatch(
       } catch {
         // Best-effort.
       }
-      completeCache.set(db, true);
+      completeCache.set(db, { complete: true, dataVersion: readDataVersion(db) });
     } else {
       completeCache.delete(db);
     }
@@ -255,7 +275,7 @@ export function runBackfillBatch(
     for (const row of rows) {
       const decoded = decodeProjectTag(row.tags);
       const entryType = decoded.type;
-      const projectHash = decoded.scope == null ? null : projectHashForScope(decoded.scope);
+      const projectHash = decoded.scope === null || decoded.scope === undefined ? null : projectHashForScope(decoded.scope);
       if (row.entry_type !== entryType || row.project_hash !== projectHash) {
         update.run(entryType, projectHash, row.id);
         updated += 1;
@@ -270,7 +290,7 @@ export function runBackfillBatch(
 
   const complete = !probeUnbackfilledExists(db);
   if (complete) {
-    completeCache.set(db, true);
+    completeCache.set(db, { complete: true, dataVersion: readDataVersion(db) });
   } else {
     completeCache.delete(db);
   }
@@ -288,7 +308,7 @@ export function runBackfillBatch(
 export function kickOpportunisticBackfill(db: DatabaseType): void {
   if (kickInProgress) return;
   try {
-    if (completeCache.get(db) === true) return;
+    if (isBackfillComplete(db)) return;
   } catch {
     return;
   }

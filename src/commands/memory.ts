@@ -121,8 +121,9 @@ export function createMemoryCommand(): Command {
           }
           try {
             const result = migrateNow(db, { batchSize, dryRun: true });
+            const remaining = result.remaining < 0 ? "unknown" : String(result.remaining);
             logger.info(
-              `[Dry Run] Memory migration preview for agent "${agent}": ${result.remaining} unbackfilled row(s) remaining.`,
+              `[Dry Run] Memory migration preview for agent "${agent}": ${remaining} unbackfilled row(s) remaining.`,
             );
           } finally {
             db.close();

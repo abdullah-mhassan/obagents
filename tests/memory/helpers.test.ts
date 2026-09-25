@@ -12,6 +12,11 @@ describe("toScope", () => {
     // points; toScope only encodes the containment decision, so a non-normalized
     // spelling must arrive at those choke points untouched.
     expect(toScope("/projects/Alpha/")).toBe("/projects/Alpha/");
-    expect(toScope("")).toBe("");
+  });
+
+  it("coerces an empty project to the Global Scope sentinel (never a wildcard)", () => {
+    // An empty string previously fell through as "" and was treated as a
+    // wildcard no-op downstream; it now owns Global Scope like undefined.
+    expect(toScope("")).toBe(GLOBAL_PROJECT_TAG);
   });
 });

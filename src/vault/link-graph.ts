@@ -12,6 +12,14 @@ export interface UpdateLinkStateOptions {
   keepProject?: boolean;
   /** The agent that re-applied targets will serve as the new active agent (unlink fallback). */
   activeAgent?: string;
+  /**
+   * Opt-in roster guard (MCP `link_agent` only): when set, extending a
+   * non-empty roster requires `extendRoster: true`. Enforced inside the
+   * operation lock, so concurrent bootstraps cannot both slip through a
+   * check-then-act window. CLI `link` never sets this — explicit operator
+   * links may always extend the roster.
+   */
+  guardRoster?: { extendRoster?: boolean };
 }
 
 /**
@@ -92,10 +100,29 @@ export class LinkGraph {
     action: LinkStateAction,
     options: UpdateLinkStateOptions = {},
   ): Promise<void> {
+    await withLinkGraphLock(() =>
+      this.updateLinkStateLocked(agentName, projectDir, targets, action, options),
+    );
+  }
+
+  /**
+   * Lock-free core of {@link updateLinkState}. The caller MUST hold
+   * `withLinkGraphLock` (e.g. a `linkAgent`/`unlinkAgent` that already holds
+   * the operation lock across its file writes) — calling this without the
+   * lock reopens the metadata race. Crashes mid-operation still leave the
+   * intent record behind for `doctor --fix`, exactly as the locking wrapper.
+   */
+  async updateLinkStateLocked(
+    agentName: string,
+    projectDir: string,
+    targets: SupportedTarget[] | string[],
+    action: LinkStateAction,
+    options: UpdateLinkStateOptions = {},
+  ): Promise<void> {
     const normProject = normalizeProjectPath(projectDir);
     const validTargets = targets as SupportedTarget[];
 
-    await withLinkGraphLock(async () => {
+    {
       // Roll forward whatever a crashed predecessor left behind first.
       await repairLinkGraphLocked();
 
@@ -121,6 +148,16 @@ export class LinkGraph {
           let prevProjectConfig: ProjectConfig | undefined;
           const nextProjectConfig = await this.updateProjectConfig(normProject, (config) => {
             prevProjectConfig = config;
+            if (
+              options.guardRoster !== undefined &&
+              config.linkedAgents.length > 0 &&
+              !config.linkedAgents.includes(agentName) &&
+              options.guardRoster.extendRoster !== true
+            ) {
+              throw new Error(
+                `Agent "${agentName}" is not linked to project "${normProject}". Linked agents: ${config.linkedAgents.join(", ")}. Pass extendRoster: true to extend the roster.`,
+              );
+            }
             const linkedAgents = [...new Set([...config.linkedAgents, agentName])];
             const activeAgent = config.activeAgent ?? agentName;
             return { ...config, linkedAgents, activeAgent };
@@ -329,7 +366,7 @@ export class LinkGraph {
       }
 
       await clearLinkIntent();
-    });
+    }
   }
 
   async link(

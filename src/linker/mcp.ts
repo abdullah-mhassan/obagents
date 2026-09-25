@@ -1,6 +1,7 @@
 import { dirname } from "node:path";
 import { logger } from "../utils/logger.js";
 import { fs } from "../utils/fs.js";
+import { withFileLock } from "../utils/mutex.js";
 import { adapters, isStaleObagentsKey, isLegacyMyagentKey } from "./adapters/mcp.js";
 import { getProjectMcpServerArgs, getProjectMcpServerName, isProjectMcpKey } from "./mcp-naming.js";
 
@@ -39,9 +40,22 @@ export function parseJsonc(raw: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+/** Shell metacharacters that must never ride into a persisted MCP `command`. */
+const UNSAFE_COMMAND_CHARS = /[;&|$`\n!{}()<>*?~#\\]/;
+
+function assertSafeBinaryCommand(cmd: string, source: string): void {
+  if (cmd.length === 0 || UNSAFE_COMMAND_CHARS.test(cmd)) {
+    throw new Error(
+      `Refusing to use ${source} as the MCP server command: it contains shell metacharacters or is empty (got "${cmd}").`,
+    );
+  }
+}
+
 export function resolveBinaryCommand(): string {
   if (process.env.OBAGENTS_BIN) {
-    return process.env.OBAGENTS_BIN;
+    const cmd = process.env.OBAGENTS_BIN;
+    assertSafeBinaryCommand(cmd, "OBAGENTS_BIN");
+    return cmd;
   }
   const arg1 = process.argv[1];
   if (arg1) {
@@ -239,14 +253,35 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
   // there. Fresh files start from an empty object, so the adapter-path copy
   // needs no retirement.
 
-  let updatedConfig: Record<string, unknown>;
-  if (action === "link") {
-    updatedConfig = adapter.inject(config, serverName, serverCommand, serverArgs);
-  } else {
-    updatedConfig = adapter.retract(config, serverName, agentName);
-  }
+  // Computed inside the write lock below from freshly read content; the
+  // validation read above stays lock-free so corrupt files fail fast without
+  // contending with real writers.
+  let updatedConfig: Record<string, unknown> = {};
 
   if (!dryRun) {
+    // Serialize global-config writers on the config path itself: concurrent
+    // links to different projects share these files, and the link/unlink
+    // operation lock does not cover gateway-only flows. Re-read under the
+    // lock so a contender's write between our validation read above and this
+    // write cannot be clobbered with stale content.
+    await withFileLock(configPath, async () => {
+    if (fs.existsSync(configPath)) {
+      rawContent = await fs.readFile(configPath, "utf8");
+      try {
+        config = parseJsonc(rawContent);
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to parse MCP configuration file at ${configPath}: ${errMsg}`);
+      }
+    } else {
+      rawContent = null;
+      config = {};
+    }
+    if (action === "link") {
+      updatedConfig = adapter.inject(config, serverName, serverCommand, serverArgs);
+    } else {
+      updatedConfig = adapter.retract(config, serverName, agentName);
+    }
     await fs.mkdir(dirname(configPath), { recursive: true });
 
     let writtenWithJsonc = false;
@@ -259,7 +294,10 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
 
       if (action === "link") {
         const root = parseTree(currentContent, undefined, { allowTrailingComma: true });
-        if (root) {
+        if (!root) {
+          throw new Error(`Failed to parse MCP configuration file at ${configPath}: content is not valid JSONC`);
+        }
+        {
           const containerNode = root.children?.find((n) => n.type === "property" && n.children?.[0]?.value === containerKey);
           const objNode = containerNode?.children?.[1];
           if (objNode && objNode.type === "object") {
@@ -327,7 +365,10 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
         const refreshedNode = findArrayNode(currentContent, "mcpServers");
         const index = refreshedNode ? findArrayEntryIndex(refreshedNode, serverName) : -1;
         if (index >= 0 || action === "link") {
-          const jsonPath = index >= 0 ? ["mcpServers", index] : ["mcpServers", -1];
+          // Explicit append index: jsonc-parser documents `-1` for append,
+          // but an explicit length keeps the entry even if that ever changes.
+          const appendIndex = refreshedNode ? (refreshedNode.children?.length ?? 0) : 0;
+          const jsonPath = index >= 0 ? ["mcpServers", index] : ["mcpServers", appendIndex];
           const newValue =
             action === "link"
               ? { name: serverName, type: "stdio", command: serverCommand, args: serverArgs }
@@ -347,13 +388,33 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
           `MCP unlink: no "mcpServers" array found in ${configPath} — nothing to remove.`,
         );
         skipWrite = true;
+      } else {
+        // Link into a config with no "mcpServers" array yet: create the
+        // container with a JSONC edit so comments and unrelated keys survive
+        // (stringifying would strip them).
+        currentContent = retireBareFromArrayText(currentContent, serverCommand, retireMode);
+        const edits = modify(
+          currentContent,
+          ["mcpServers", 0],
+          { name: serverName, type: "stdio", command: serverCommand, args: serverArgs },
+          { formattingOptions: JSONC_FORMATTING },
+        );
+        await fs.writeFile(configPath, applyEdits(currentContent, edits), "utf8");
+        writtenWithJsonc = true;
       }
     }
 
     if (!writtenWithJsonc && !skipWrite) {
+      if (rawContent) {
+        // An existing file that reached here has a shape no writer path
+        // handled: rewriting it via JSON.stringify would strip comments and
+        // unrelated keys. Fail loudly instead of clobbering user settings.
+        throw new Error(`Refusing to rewrite MCP configuration file at ${configPath}: unrecognized structure; preserving user content.`);
+      }
       await fs.writeFile(configPath, JSON.stringify(updatedConfig, null, 2) + "\n", "utf8");
     }
 
     logger.success(`[MCP] ${action === "link" ? "Added" : "Removed"} ${serverName} in ${configPath}`);
+    });
   }
 }

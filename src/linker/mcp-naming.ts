@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { projectVault } from "../vault/project.js";
 
 /**
@@ -25,8 +24,10 @@ export function getProjectMcpServerName(projectDir: string): string {
 /**
  * The single shared expected-args definition: the gateway is always pinned
  * to its project. `getAgentMcpConfig` (engine.ts) composes name + args;
- * file-based writers and the Codex CLI hooks use these directly.
+ * file-based writers and the Codex CLI hooks use these directly. Normalized
+ * exactly like the server-name hash, so one project reached via a symlink
+ * alias never yields a matching name with mismatched args.
  */
 export function getProjectMcpServerArgs(projectDir: string): string[] {
-  return ["serve", "--project", resolve(projectDir)];
+  return ["serve", "--project", projectVault.normalizeProjectPath(projectDir)];
 }

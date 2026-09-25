@@ -76,8 +76,7 @@ CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
   VALUES('delete', old.id, old.agent_name, old.content, old.tags);
 END;
 
-DROP TRIGGER IF EXISTS episodes_au;
-CREATE TRIGGER episodes_au AFTER UPDATE OF content, tags, agent_name ON episodes BEGIN
+CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE OF content, tags, agent_name ON episodes BEGIN
   INSERT INTO episodes_fts(episodes_fts, rowid, agent_name, content, tags)
   VALUES('delete', old.id, old.agent_name, old.content, old.tags);
   INSERT INTO episodes_fts(rowid, agent_name, content, tags)
@@ -211,6 +210,7 @@ const MIGRATIONS: Array<(db: DatabaseType) => void> = [
 ];
 
 export function executeSchema(db: DatabaseType): void {
+  narrowUpdateTrigger(db);
   db.exec(SCHEMA_SQL);
   backfillFtsFromContent(db);
   const current = db.pragma("user_version", { simple: true }) as number;
@@ -279,9 +279,50 @@ export function executeSchema(db: DatabaseType): void {
  * into the shadow — so it only arises from manual corruption outside the
  * store API, where the next content write surfaces it loudly.
  */
+/**
+ * Narrow a legacy wide `episodes_au` trigger (fires on ANY column update) to
+ * the content/tags/agent_name column list, once per database. Already-narrow
+ * triggers are left untouched, so steady-state opens never DROP — concurrent
+ * cold opens cannot interleave into a missing-trigger window or an
+ * 'already exists' CREATE failure.
+ */
+function narrowUpdateTrigger(db: DatabaseType): void {
+  let sql: string | null = null;
+  try {
+    const row = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'episodes_au'")
+      .get() as { sql: string | null } | undefined;
+    sql = row?.sql ?? null;
+  } catch {
+    return;
+  }
+  if (sql === null) return; // No trigger yet; SCHEMA_SQL creates it.
+  if (/AFTER\s+UPDATE\s+OF/i.test(sql)) return; // Already narrow.
+  db.exec("DROP TRIGGER IF EXISTS episodes_au");
+}
+
 function backfillFtsFromContent(db: DatabaseType): void {
-  const maxEpisodes = (db.prepare("SELECT MAX(id) AS m FROM episodes").get() as { m: number | null }).m;
-  if (maxEpisodes === null) return;
+  let maxEpisodes: number | null = null;
+  try {
+    maxEpisodes = (db.prepare("SELECT MAX(id) AS m FROM episodes").get() as { m: number | null }).m;
+  } catch {
+    // Missing/corrupt table: migrations below recreate it; the FTS probe
+    // cannot run before the content table exists.
+    return;
+  }
+  if (maxEpisodes === null) {
+    // Episodes emptied out (e.g. prune-all): a non-empty FTS index would
+    // serve ghost MATCH hits, so rebuild it back to empty exactly once.
+    try {
+      const indexed = (db.prepare("SELECT COUNT(*) AS n FROM episodes_fts_docsize").get() as { n: number }).n;
+      if (indexed > 0) {
+        db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
+      }
+    } catch {
+      // Shadow table unreadable here; the unreadable path below rebuilds.
+    }
+    return;
+  }
   let maxIndexed: number | null = null;
   let unreadable = false;
   try {
@@ -290,7 +331,14 @@ function backfillFtsFromContent(db: DatabaseType): void {
     unreadable = true;
   }
   if (unreadable || maxIndexed !== maxEpisodes) {
-    db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
+    try {
+      db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
+    } catch (err) {
+      throw new Error(
+        "FTS index rebuild failed; run `obagents memory rebuild-db` to restore from the episodes.jsonl mirror",
+        { cause: err },
+      );
+    }
   }
 }
 

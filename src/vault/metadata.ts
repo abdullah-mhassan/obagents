@@ -3,7 +3,7 @@ import { fs, writeJsonAtomic } from "../utils/fs.js";
 import { normalizeProjectPath } from "./project.js";
 import { type SupportedTarget } from "../utils/constants.js";
 import { logger } from "../utils/logger.js";
-import { withLock, withFileLock } from "../utils/mutex.js";
+import { withFileLock } from "../utils/mutex.js";
 import { CorruptStoreError } from "../utils/errors.js";
 
 export type AgentProjectLink = {
@@ -23,7 +23,9 @@ async function writeAgentMetaFile(name: string, meta: AgentMeta): Promise<void> 
 }
 
 export function initializeAgentMeta(name: string, meta: AgentMeta): Promise<void> {
-  return withLock(getAgentMetaPath(name), () => writeAgentMetaFile(name, meta));
+  // Cross-process file lock, not the in-process chain: concurrent creators in
+  // separate processes must serialize on this file like every other store.
+  return withFileLock(getAgentMetaPath(name), () => writeAgentMetaFile(name, meta));
 }
 
 export function updateAgentMeta(

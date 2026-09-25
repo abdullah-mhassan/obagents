@@ -3,7 +3,7 @@
 // disposable temp dir. A vault resolving to the real ~/.obagents is refused
 // outright — the run never deletes a vault it did not create.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,16 @@ const envVault = process.env.OBAGENTS_VAULT_DIR;
 // A vault resolving to the real ~/.obagents is refused outright (R10): the
 // smoke run must never delete a vault it did not create, so there is no
 // backup/restore path and nothing to validate — it exits before touching disk.
-const isRealVault = !!envVault && resolve(envVault) === resolve(realVaultRoot);
+// Both sides are canonicalized (symlinks, /private aliases, `.`/`..`
+// segments) so a symlinked alias of the real vault cannot bypass the refusal.
+const canonPath = (p) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+};
+const isRealVault = !!envVault && canonPath(envVault) === canonPath(realVaultRoot);
 if (isRealVault) {
   console.error(
     `smoke: refusing to run against the real vault ${realVaultRoot} ` +
@@ -40,19 +49,34 @@ let projectDir = rawProjectDir;
 
 // Removal is restricted to directories this run created under the OS temp
 // dir: a stray OBAGENTS_VAULT_DIR or signal-time path can never widen into a
-// foreign delete.
-const tmpRoot = resolve(tmpdir()) + sep;
+// foreign delete. Canonicalized (macOS /var -> /private/var aliases) so the
+// prefix check cannot mismatch the realpath'd fixture dirs and leak them.
+const tmpRoot = canonPath(tmpdir()) + sep;
 function safeRm(dir) {
   if (!dir) return;
-  const resolved = resolve(dir);
+  let resolved;
+  try {
+    resolved = canonPath(dir);
+  } catch {
+    return;
+  }
   if (!resolved.startsWith(tmpRoot)) {
     console.error(`smoke: refusing to remove non-temp path ${resolved}`);
     return;
   }
-  rmSync(resolved, { recursive: true, force: true });
+  try {
+    rmSync(resolved, { recursive: true, force: true });
+  } catch (err) {
+    // Cleanup runs in finally/signal handlers: a removal failure must never
+    // mask the run's real result.
+    console.error(`smoke: cleanup of ${resolved} failed: ${err?.message ?? err}`);
+  }
 }
 
+let cleaned = false;
 function removeThrowawayDirs() {
+  if (cleaned) return;
+  cleaned = true;
   for (const d of [templateDir, projectDir, smokeHome]) safeRm(d);
   // The default vault is a throwaway this run created; a caller-supplied
   // vault is foreign and is always left alone.
@@ -61,10 +85,10 @@ function removeThrowawayDirs() {
 
 // A signal mid-run must not leave throwaway fixtures behind. The real vault
 // is never touched (refused above), so there is nothing to restore here.
-for (const signal of ["SIGINT", "SIGTERM"]) {
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) {
   process.on(signal, () => {
     removeThrowawayDirs();
-    process.exit(128 + (signal === "SIGINT" ? 2 : 15));
+    process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGTERM" ? 15 : signal === "SIGHUP" ? 1 : 3));
   });
 }
 
@@ -94,6 +118,16 @@ try {
   }
 
   // --- vault setup: only throwaway locations are ever created ---
+  // A caller-supplied vault that already holds agents is refused: fixtures
+  // would otherwise pollute/overwrite it with no backup and no cleanup.
+  if (!ownsVault) {
+    const agentsDir = join(vaultRoot, "agents");
+    if (existsSync(agentsDir) && readdirSync(agentsDir).length > 0) {
+      throw new Error(
+        `smoke: refusing to use non-empty vault ${vaultRoot} (OBAGENTS_VAULT_DIR points at existing agents). Point it at an empty or throwaway directory.`,
+      );
+    }
+  }
   mkdirSync(vaultRoot, { recursive: true });
   mkdirSync(smokeHome, { recursive: true });
 

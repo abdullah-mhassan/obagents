@@ -1,8 +1,9 @@
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { AdapterResult, McpServerConfig, LinkContext, TargetAdapter } from "./types.js";
 import { createMapper } from "./mappers/base.js";
 import { DESCRIPTORS } from "./mappers/declarations.js";
 import { compileAgentContext, compileRosterContext } from "../vault/compiler.js";
+import { projectVault } from "../vault/project.js";
 import type { SupportedTarget } from "../utils/constants.js";
 import { fs } from "../utils/fs.js";
 
@@ -76,7 +77,9 @@ export function getAgentMcpConfig(_agentName?: string, projectDir?: string): Mcp
   if (!projectDir) {
     return { name: "obagents", command, args: ["serve"] };
   }
-  const resolvedDir = resolve(projectDir);
+  // Canonicalize exactly like link/diff (ancestor root), so every surface
+  // derives the same per-project key and pin instead of ping-ponging.
+  const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
   return {
     name: getProjectMcpServerName(resolvedDir),
     command,
@@ -181,7 +184,7 @@ export class TargetAdapterEngine {
     targets: string[],
     options?: TargetApplyOptions,
   ): Promise<TargetApplyResult[]> {
-    const resolvedDir = resolve(projectDir);
+    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
     const context = this.createContext(
       agentName,
       resolvedDir,
@@ -226,7 +229,7 @@ export class TargetAdapterEngine {
     targets: string[],
     options?: TargetRemoveOptions,
   ): Promise<TargetRemoveResult[]> {
-    const resolvedDir = resolve(projectDir);
+    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
     const context = this.createContext(agentName, resolvedDir, targets);
     const results: TargetRemoveResult[] = [];
 
@@ -255,7 +258,7 @@ export class TargetAdapterEngine {
     targetKey: string,
     rosterContext?: { rosterAgents?: string[]; activeAgent?: string },
   ): Promise<{ content: string; mcpConfig?: McpServerConfig }> {
-    const resolvedDir = resolve(projectDir);
+    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
     const context = this.createContext(
       agentName,
       resolvedDir,
@@ -285,7 +288,7 @@ export class TargetAdapterEngine {
     targetKey: string,
     rosterContext?: { rosterAgents?: string[]; activeAgent?: string },
   ): Promise<{ status: DriftStatus; diff?: string }> {
-    const resolvedDir = resolve(projectDir);
+    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
     const adapter = this.registry.get(targetKey as SupportedTarget);
     const descriptor = DESCRIPTORS.find((d) => d.key === targetKey);
 

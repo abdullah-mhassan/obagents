@@ -175,7 +175,23 @@ export function getAgentsDir(): string {
   return join(getVaultRoot(), AGENTS_DIR_NAME);
 }
 
+const AGENT_DIR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/**
+ * Guard every vault path join against directory escape: agent names reach
+ * `join()` from CLI args, MCP tool params, and DB/API layers. `../` would
+ * widen mkdir/write/rm into arbitrary directories.
+ */
+function assertSafeAgentName(name: string): void {
+  if (!AGENT_DIR_NAME_PATTERN.test(name)) {
+    throw new Error(
+      `Invalid agent name "${name}": must match [A-Za-z0-9_-]+ (no path separators).`,
+    );
+  }
+}
+
 export function getAgentDir(name: string): string {
+  assertSafeAgentName(name);
   return join(getAgentsDir(), name);
 }
 

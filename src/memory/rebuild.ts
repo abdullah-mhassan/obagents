@@ -115,9 +115,16 @@ export function rebuildDbFromJsonl(
   if (!options.inMemory && existsSync(dbPath)) {
     const live = openDatabase({ agentName, path: dbPath, inMemory: false, readonly: true });
     try {
-      const maxLive = live
-        .prepare("SELECT MAX(id) AS m FROM episodes")
-        .get() as { m: number | null };
+      let maxLive: { m: number | null };
+      try {
+        maxLive = live
+          .prepare("SELECT MAX(id) AS m FROM episodes")
+          .get() as { m: number | null };
+      } catch {
+        // Corrupt or missing table is exactly the case rebuild exists to
+        // recover: treat the live store as empty and restore the mirror.
+        maxLive = { m: null };
+      }
       const maxMirror = episodes.reduce((max, ep) => Math.max(max, ep.id), 0);
       if (maxLive.m !== null && maxLive.m > maxMirror) {
         if (!options.force) {
@@ -140,6 +147,10 @@ export function rebuildDbFromJsonl(
 
   try {
     const rebuildTx = db.transaction((list: Episode[]) => {
+      // Clear self-referential links first: with `foreign_keys = ON`, a bare
+      // `DELETE FROM episodes` trips the supersedes/archived_by FKs and fails
+      // the whole rebuild on any linked database.
+      db.prepare("UPDATE episodes SET supersedes = NULL, archived_by = NULL").run();
       db.prepare("DELETE FROM episodes").run();
 
       // Pass one: insert every Episode with its self-referential links NULL.
@@ -165,7 +176,7 @@ export function rebuildDbFromJsonl(
         const projectHash = decoded.scope == null ? null : projectHashForScope(decoded.scope);
         insertStmt.run(
           ep.id,
-          ep.agent_name || agentName,
+          agentName,
           ep.source,
           ep.content,
           ep.tags ?? null,

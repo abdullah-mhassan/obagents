@@ -5,7 +5,6 @@ import { agentExists, createAgent, validateAgentName } from "../../vault/agent.j
 import { compileAgentContext } from "../../vault/compiler.js";
 import { vaultSync, vaultSyncEngine } from "../../vault/sync.js";
 import { CONSOLIDATION_TARGETS, consolidateCoreFile } from "../../memory/consolidation.js";
-import { resolve } from "node:path";
 import { normalizeProjectPath } from "../../vault/project.js";
 import { errorResult, jsonResult, logToolCall, messageOf, optionalBoolean, type RegisterToolsOptions } from "./utils.js";
 import { CORE_TARGETS } from "../../utils/constants.js";
@@ -83,7 +82,20 @@ async function resolveProjectDirAndCheckRoster(
   }
   // Standalone mode (no gateway): the invoking process is the trust boundary.
   // An explicit project wins; otherwise fall back to the server's project.
-  return { projectDir: projectParam ? resolve(projectParam) : options.projectDir };
+  // The roster still applies: a populated roster that does not list the agent
+  // rejects, exactly like the gateway branch. Bootstrap (empty roster) and
+  // re-linking a member stay open.
+  const projectDir = projectParam ? normalizeProjectPath(projectParam) : options.projectDir;
+  if (projectDir) {
+    const roster = await vaultSyncEngine.getAgentsForProject(projectDir);
+    if (roster.length > 0 && !roster.includes(agent)) {
+      return {
+        projectDir,
+        error: `Agent "${agent}" is not linked to project "${projectDir}". Linked agents: ${roster.join(", ")}`,
+      };
+    }
+  }
+  return { projectDir };
 }
 
 export function registerHiveTools(
@@ -126,26 +138,35 @@ export function registerHiveTools(
           const resolved = await options.resolveGateway({ project: projectPath, allowEmptyRoster: true });
           projectDir = resolved.projectDir;
         } else {
-          projectDir = projectPath ? normalizeProjectPath(projectPath) : options.projectDir;
+          projectDir = projectPath ? normalizeProjectPath(projectPath) : options.projectDir ? normalizeProjectPath(options.projectDir) : undefined;
         }
 
         // Roster guard: pulling an unrelated agent into a populated roster
         // would grant its memory to another project via consult/read_state.
         // Bootstrap (empty roster) and re-linking a member stay open;
         // extending the roster needs the explicit extendRoster flag.
-        if (projectDir) {
-          const roster = await vaultSyncEngine.getAgentsForProject(projectDir);
+        // Resolve the effective directory BEFORE the guard: linkAgent falls
+        // back to the server cwd when projectDir is undefined, so an omitted
+        // projectPath must check the same directory linkAgent will use.
+        // The pre-check throws early with a clear message; the same rule is
+        // re-enforced inside the link-graph lock (guardRoster) so concurrent
+        // bootstraps cannot both slip through the check-then-act window.
+        const effectiveDir = projectDir ?? normalizeProjectPath(process.cwd());
+        reportProject(effectiveDir);
+        {
+          const roster = await vaultSyncEngine.getAgentsForProject(effectiveDir);
           if (roster.length > 0 && !roster.includes(validated) && extendRoster !== true) {
             throw new Error(
-              `Agent "${validated}" is not linked to project "${projectDir}". Linked agents: ${roster.join(", ")}. Pass extendRoster: true to extend the roster.`,
+              `Agent "${validated}" is not linked to project "${effectiveDir}". Linked agents: ${roster.join(", ")}. Pass extendRoster: true to extend the roster.`,
             );
           }
         }
-        reportProject(projectDir);
 
         const outcome = await vaultSync.linkAgent(validated, {
           targets,
-          projectDir,
+          projectDir: effectiveDir,
+          guardRoster: true,
+          extendRoster,
         });
         return { success: true, outcome };
       });

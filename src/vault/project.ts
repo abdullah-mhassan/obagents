@@ -38,7 +38,15 @@ export class ProjectVault {
   }
 
   findProjectRoot(dir: string): string | null {
-    let currentDir = resolve(dir);
+    // Canonicalize each level before the exists check: a symlinked subdir
+    // must discover the realpath root instead of minting a duplicate
+    // `.obagents-project.json` beside it.
+    let currentDir: string;
+    try {
+      currentDir = realpathSync(dir);
+    } catch {
+      currentDir = resolve(dir);
+    }
     while (true) {
       const jsonPath = join(currentDir, PROJECT_CONFIG_FILE);
       if (fs.existsSync(jsonPath)) {
@@ -69,13 +77,30 @@ export class ProjectVault {
    * from the root (activate/unlink/diff agree).
    */
   resolveCanonicalProjectDir(projectDir: string): string {
-    const resolved = resolve(projectDir);
+    // Realpath first so symlink spellings converge on one directory before
+    // the ancestor-root lookup; the graph, target writes, and MCP pins then
+    // key on the same dir. Non-symlink paths are unaffected (realpath is
+    // identity there).
+    let resolved: string;
+    try {
+      resolved = realpathSync(projectDir);
+    } catch {
+      resolved = resolve(projectDir);
+    }
     return this.findProjectRoot(resolved) ?? resolved;
   }
 
   private getProjectConfigPath(projectDir: string): string {
-    const rootDir = this.findProjectRoot(projectDir);
-    return join(rootDir ?? projectDir, PROJECT_CONFIG_FILE);
+    // Realpath-aware like findProjectRoot: a symlinked subdir must read the
+    // root's config, not a phantom sibling.
+    let canonical: string;
+    try {
+      canonical = realpathSync(projectDir);
+    } catch {
+      canonical = resolve(projectDir);
+    }
+    const rootDir = this.findProjectRoot(canonical);
+    return join(rootDir ?? canonical, PROJECT_CONFIG_FILE);
   }
 
   async getProjectConfig(projectDir: string): Promise<ProjectConfig> {

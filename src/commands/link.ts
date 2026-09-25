@@ -15,7 +15,7 @@ export function collectTarget(value: string, previous: string[]): string[] {
  * `--target cursor,generic` forms. Returns undefined when nothing was passed
  * so the caller falls back to the interactive multi-select.
  */
-export function parseTargetOption(input?: string | string[]): string[] | undefined {
+export function parseTargetOption(input?: string | string[], allowed?: readonly string[]): string[] | undefined {
   if (!input) return undefined;
   const list = Array.isArray(input) ? input : [input];
   const parsed = list
@@ -23,7 +23,16 @@ export function parseTargetOption(input?: string | string[]): string[] | undefin
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
   if (parsed.length === 0) return undefined;
-  return [...new Set(parsed)];
+  const deduped = [...new Set(parsed)];
+  // Fail fast on typos with the supported list instead of surfacing late
+  // engine errors after interactive/agent resolution.
+  const supported = allowed ?? listSupportedTargets();
+  for (const t of deduped) {
+    if (!supported.includes(t)) {
+      throw new Error(`Unsupported target "${t}". Supported: ${supported.join(", ")}.`);
+    }
+  }
+  return deduped;
 }
 
 export function createLinkCommand(): Command {

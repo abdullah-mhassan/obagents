@@ -23,17 +23,37 @@ export function createDiffCommand(): Command {
             // The Link Graph claims links (a Roster exists) but none of them
             // can be inspected — e.g. the agent side keys a subdirectory while
             // the project side lives at the root. A CI gate must not pass on
-            // this state, so fail loudly and name the repair command.
-            logger.error(
-              `Project in ${projectDir} claims linked agents (${rosterAgents.join(", ")}) ` +
-                `but no linked targets could be inspected. The Link Graph disagrees with the agent stores. ` +
-                `Run "obagents doctor --fix" to reconcile the Link Graph.`,
-            );
-            process.exitCode = 1;
+            // this state. With --fix, reconcile the Link Graph first (doctor
+            // --fix), then re-inspect; without it, fail loudly and name the
+            // repair command.
+            if (options.fix) {
+              const { repairLinkGraph } = await import("../vault/doctor.js");
+              await repairLinkGraph({ projectDir: options.project });
+              const retry = await diffProject(options.project);
+              if (retry.targets.length === 0) {
+                logger.error(
+                  `Project in ${retry.projectDir} still claims linked agents (${retry.rosterAgents.join(", ")}) ` +
+                    `but no linked targets could be inspected after "obagents doctor --fix".`,
+                );
+                process.exitCode = 1;
+                return;
+              }
+              // Repaired into an inspectable state: fall through to the
+              // normal drift loop below with the fresh inspection.
+              targets.push(...retry.targets);
+            } else {
+              logger.error(
+                `Project in ${projectDir} claims linked agents (${rosterAgents.join(", ")}) ` +
+                  `but no linked targets could be inspected. The Link Graph disagrees with the agent stores. ` +
+                  `Run "obagents doctor --fix" to reconcile the Link Graph.`,
+              );
+              process.exitCode = 1;
+              return;
+            }
+          } else {
+            logger.info(`No linked OB Agents targets found in ${projectDir}.`);
             return;
           }
-          logger.info(`No linked OB Agents targets found in ${projectDir}.`);
-          return;
         }
 
         let drift = 0;

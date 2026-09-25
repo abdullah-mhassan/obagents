@@ -3,6 +3,7 @@ import { targetAdapterEngine, TargetAdapterEngine } from "../linker/engine.js";
 import { agentExists } from "./agent.js";
 import { vaultGraph, LinkGraph } from "./link-graph.js";
 import { projectVault } from "./project.js";
+import { withLinkGraphLock } from "./link-journal.js";
 import { SUPPORTED_TARGETS, CORE_TARGETS, type SupportedTarget, type CoreTarget } from "../utils/constants.js";
 import { fs } from "../utils/fs.js";
 import { logger } from "../utils/logger.js";
@@ -13,6 +14,13 @@ export interface LinkOptions {
   force?: boolean;
   replace?: boolean;
   projectDir?: string;
+  /**
+   * Enforce the roster guard inside the link-graph lock (MCP `link_agent`):
+   * extending a non-empty roster requires `extendRoster: true`. When
+   * `guardRoster` is false/omitted (CLI links), any roster may be extended.
+   */
+  guardRoster?: boolean;
+  extendRoster?: boolean;
 }
 
 export interface UnlinkOptions {
@@ -83,11 +91,15 @@ function resolveLinkingTargets(explicitTargets?: string[]): string[] {
 }
 
 export class RollbackFailedError extends Error {
+  readonly originalError: Error;
+  readonly orphanedTargets: string[];
+  readonly projectDir: string;
+  readonly operation: "link" | "unlink";
   constructor(
-    public readonly originalError: Error,
-    public readonly orphanedTargets: string[],
-    public readonly projectDir: string,
-    public readonly operation: "link" | "unlink" = "link",
+    originalError: Error,
+    orphanedTargets: string[],
+    projectDir: string,
+    operation: "link" | "unlink" = "link",
   ) {
     const origMsg = originalError.message;
     const targetList = orphanedTargets.join(", ");
@@ -103,14 +115,23 @@ export class RollbackFailedError extends Error {
           `to restore, or "obagents unlink --target ${targetArg}" to finish cleaning up. Original error: ${origMsg}`;
     super(message);
     this.name = "RollbackFailedError";
+    this.originalError = originalError;
+    this.orphanedTargets = orphanedTargets;
+    this.projectDir = projectDir;
+    this.operation = operation;
   }
 }
 
 export class VaultSyncEngine {
+  private targetEngine: TargetAdapterEngine;
+  private graph: LinkGraph;
   constructor(
-    private targetEngine: TargetAdapterEngine = targetAdapterEngine,
-    private graph: LinkGraph = vaultGraph,
-  ) {}
+    targetEngine: TargetAdapterEngine = targetAdapterEngine,
+    graph: LinkGraph = vaultGraph,
+  ) {
+    this.targetEngine = targetEngine;
+    this.graph = graph;
+  }
 
   /**
    * One canonical directory per project: the discovered ancestor root when
@@ -130,6 +151,15 @@ export class VaultSyncEngine {
 
     const projectDir = this.canonicalProjectDir(options.projectDir);
     const targets = resolveLinkingTargets(options.targets);
+
+    // Whole-operation lock: target file writes (markdown blocks, MCP configs,
+    // external CLI registrations) and the link-graph commit run under one
+    // operation-level lock, so concurrent links cannot interleave
+    // read-modify-write cycles into lost blocks or file/graph divergence.
+    // The graph commit uses the lock-free variant — the locking wrapper would
+    // deadlock on the already-held lock. Dry-run skips the lock (Q6-A):
+    // previews stay contention-free and side-effect-free.
+    const run = async (): Promise<LinkOutcome> => {
     const warnings: string[] = [];
 
     const rosterAgents = await this.getAgentsForProject(projectDir);
@@ -185,8 +215,13 @@ export class VaultSyncEngine {
 
       if (!options.dryRun) {
         // Inside the same rollback scope as the target writes: if the metadata
-        // commit throws, the target files must be rolled back too.
-        await this.graph.updateLinkState(name, projectDir, targets, "link", { replace: options.replace });
+        // commit throws, the target files must be rolled back too. Lock-free
+        // variant: this method already holds the operation lock (see above) —
+        // the locking wrapper would deadlock on re-acquisition.
+        await this.graph.updateLinkStateLocked(name, projectDir, targets, "link", {
+          replace: options.replace,
+          guardRoster: options.guardRoster === true ? { extendRoster: options.extendRoster } : undefined,
+        });
       }
     } catch (err) {
       if (!options.dryRun) {
@@ -239,6 +274,11 @@ export class VaultSyncEngine {
     }
 
     return { agent: name, projectDir, results, warnings };
+    };
+    if (options.dryRun) {
+      return run();
+    }
+    return withLinkGraphLock(run);
   }
 
   /**
@@ -286,6 +326,11 @@ export class VaultSyncEngine {
     const projectDir = this.canonicalProjectDir(options.projectDir);
     const targets = resolveTargets(options.targets);
 
+    // Same whole-operation lock as the link path: removals, the fallback
+    // re-application, and the graph commit serialize against concurrent
+    // links/unlinks. Lock-free commit variant inside (see linkAgent).
+    // Dry-run skips the lock.
+    const run = async (): Promise<UnlinkOutcome> => {
     const linkedAgents = await this.graph.getAgentsForProject(projectDir);
     const remainingAgents = linkedAgents.filter((a) => a !== name);
     const activeAgent = await this.graph.getActiveAgentForProject(projectDir);
@@ -297,6 +342,28 @@ export class VaultSyncEngine {
         : undefined;
 
     let results: Array<{ target: string; key: string; cleaned: boolean }> = [];
+    // Snapshot pre-command bytes for every target file (like the link path),
+    // so a later failure restores byte-identical content instead of
+    // re-applying fresh markers — including the fallback agent's files when
+    // the fallback re-application itself is what fails.
+    const byteSnapshots = new Map<string, { path: string; exists: boolean; bytes?: string }>();
+    if (!options.dryRun) {
+      const snapshotKeys = new Set<string>(targets);
+      for (const key of snapshotKeys) {
+        if (byteSnapshots.has(key)) continue;
+        const filePath = this.targetEngine.getAdapter(key)?.filePath?.(projectDir);
+        if (!filePath) continue;
+        if (!fs.existsSync(filePath)) {
+          byteSnapshots.set(key, { path: filePath, exists: false });
+          continue;
+        }
+        try {
+          byteSnapshots.set(key, { path: filePath, exists: true, bytes: await fs.readFile(filePath, "utf8") });
+        } catch {
+          byteSnapshots.set(key, { path: filePath, exists: true });
+        }
+      }
+    }
     try {
       for (const key of targets) {
         let otherAgentHasTarget = false;
@@ -325,31 +392,55 @@ export class VaultSyncEngine {
 
       if (!options.dryRun) {
         // Same rollback scope as the target writes: a metadata failure must
-        // trigger re-application of the unlinked agent.
-        await this.graph.updateLinkState(name, projectDir, targets, "unlink", {
+        // trigger recovery. Lock-free variant — the operation lock is already
+        // held (see above); the locking wrapper would deadlock.
+        await this.graph.updateLinkStateLocked(name, projectDir, targets, "unlink", {
           activeAgent: fallbackAgent,
         });
       }
     } catch (err) {
       if (!options.dryRun) {
-        try {
-          const rosterAgents = await this.getAgentsForProject(projectDir);
-          const currentActiveAgent = await this.getActiveAgentForProject(projectDir);
-          await this.targetEngine.applyTargets(name, projectDir, targets, {
-            rosterAgents,
-            activeAgent: currentActiveAgent,
-            dryRun: false,
-            force: true,
-          });
-        } catch {
+        // Restore byte-identical pre-command content for every touched file:
+        // the unlinked agent's files AND the fallback agent's re-applied
+        // files. Re-applying would stamp fresh `generated` markers instead of
+        // the previous bytes; entries without a snapshot (no file path, or an
+        // unreadable pre-command read) fall back to re-applying the unlinked
+        // agent so no partial write survives.
+        const restoreFailures: string[] = [];
+        for (const [key, snapshot] of byteSnapshots) {
+          try {
+            if (snapshot.exists && snapshot.bytes !== undefined) {
+              await fs.writeFile(snapshot.path, snapshot.bytes, "utf8");
+            } else if (!snapshot.exists) {
+              await fs.rm(snapshot.path, { force: true });
+            } else {
+              const rosterAgents = await this.getAgentsForProject(projectDir);
+              const currentActiveAgent = await this.getActiveAgentForProject(projectDir);
+              await this.targetEngine.applyTargets(name, projectDir, [key], {
+                rosterAgents,
+                activeAgent: currentActiveAgent,
+                dryRun: false,
+                force: true,
+              });
+            }
+          } catch {
+            restoreFailures.push(key);
+          }
+        }
+        if (restoreFailures.length > 0) {
           const originalError = err instanceof Error ? err : new Error(String(err));
-          throw new RollbackFailedError(originalError, targets, projectDir, "unlink");
+          throw new RollbackFailedError(originalError, restoreFailures, projectDir, "unlink");
         }
       }
       throw err;
     }
 
     return { agent: name, projectDir, results };
+    };
+    if (options.dryRun) {
+      return run();
+    }
+    return withLinkGraphLock(run);
   }
 
   async syncAgentAcrossProjects(
@@ -367,6 +458,7 @@ export class VaultSyncEngine {
 
     const projectOutcomes: SyncProjectOutcome[] = [];
     let syncedCount = 0;
+    const syncErrors: string[] = [];
 
     for (const projectDir of projects) {
       const targets = await this.getTargetsForAgent(agentName, projectDir);
@@ -386,18 +478,36 @@ export class VaultSyncEngine {
         continue;
       }
 
-      const outcome = await this.linkAgent(agentName, {
-        targets: linkable,
-        dryRun: options?.dryRun,
-        projectDir,
-      });
+      // Best-effort per project: one project's failure must not orphan the
+      // remaining projects' sync. Collect the error and keep going.
+      try {
+        const outcome = await this.linkAgent(agentName, {
+          targets: linkable,
+          dryRun: options?.dryRun,
+          projectDir,
+        });
 
-      projectOutcomes.push({
-        projectDir,
-        results: outcome.results.map((r) => ({ target: r.target, result: r.result })),
-        warnings: [...warnings, ...outcome.warnings],
-      });
-      syncedCount++;
+        projectOutcomes.push({
+          projectDir,
+          results: outcome.results.map((r) => ({ target: r.target, result: r.result })),
+          warnings: [...warnings, ...outcome.warnings],
+        });
+        syncedCount++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        syncErrors.push(`${projectDir}: ${msg}`);
+        projectOutcomes.push({
+          projectDir,
+          results: [],
+          warnings: [...warnings, `Sync failed for this project: ${msg}`],
+        });
+      }
+    }
+
+    if (syncErrors.length > 0) {
+      logger.warning(
+        `Sync for agent "${agentName}" completed with ${syncErrors.length} error(s): ${syncErrors.join("; ")}`,
+      );
     }
 
     if (syncedCount === 0) {
@@ -430,6 +540,7 @@ export class VaultSyncEngine {
           `Run: obagents link ${name} --target <tool>`,
       );
     }
+    const prevActive = await this.getActiveAgentForProject(normDir);
 
     await this.targetEngine.applyTargets(name, normDir, targets, {
       rosterAgents: linkedAgents,
@@ -439,7 +550,42 @@ export class VaultSyncEngine {
     });
 
     if (!options?.dryRun) {
-      await this.graph.setActiveAgentForProject(normDir, name);
+      // Re-validate after the file writes: a concurrent link/unlink may have
+      // changed the roster mid-flight. Roll the files back to the previous
+      // active agent instead of leaving them flipped with stale metadata.
+      const freshLinked = await this.getAgentsForProject(normDir);
+      if (!freshLinked.includes(name)) {
+        if (prevActive && freshLinked.includes(prevActive)) {
+          const prevTargets = await this.getTargetsForAgent(prevActive, normDir);
+          await this.targetEngine.applyTargets(prevActive, normDir, prevTargets, {
+            rosterAgents: freshLinked,
+            activeAgent: prevActive,
+            dryRun: false,
+            force: true,
+          });
+        }
+        throw new Error(
+          `Agent "${name}" is no longer linked to this project (concurrent change). File writes were rolled back.`,
+        );
+      }
+      try {
+        await this.graph.setActiveAgentForProject(normDir, name);
+      } catch (err) {
+        if (prevActive && prevActive !== name) {
+          try {
+            const prevTargets = await this.getTargetsForAgent(prevActive, normDir);
+            await this.targetEngine.applyTargets(prevActive, normDir, prevTargets, {
+              rosterAgents: freshLinked,
+              activeAgent: prevActive,
+              dryRun: false,
+              force: true,
+            });
+          } catch {
+            // Best-effort rollback; the original error still throws below.
+          }
+        }
+        throw err;
+      }
     }
   }
 

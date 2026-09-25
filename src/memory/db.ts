@@ -66,10 +66,12 @@ export interface DatabaseOptions {
 
 export function openDatabase(options: DatabaseOptions): DatabaseType {
   const dbPath = options.inMemory ? ":memory:" : (options.path ?? getDbPath(options.agentName));
+  // Prove the native binding first: a broken/missing better-sqlite3 must fail
+  // fast without leaving freshly mkdir'd agent directories behind.
+  const Database = loadDatabaseConstructor();
   if (dbPath !== ":memory:" && !options.readonly) {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
-  const Database = loadDatabaseConstructor();
   const db = new Database(dbPath, options.readonly ? { readonly: true } : undefined);
   if (!options.readonly) {
     applyWalAndSchema(db);

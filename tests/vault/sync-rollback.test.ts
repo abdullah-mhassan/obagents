@@ -139,7 +139,10 @@ describe("VaultSyncEngine rollback failure error handling", () => {
       }),
     ).rejects.toThrow("Remove failed");
 
-    expect(mockApply).toHaveBeenCalledWith("my-agent", tmpRoot, ["cursor"], expect.objectContaining({ force: true }));
+    // Recovery restores byte-identical pre-command content (the cursor file
+    // did not exist before the run, so its absence is restored) instead of
+    // re-applying fresh markers — the re-apply path stays untouched.
+    expect(mockApply).not.toHaveBeenCalled();
   });
 
   it("throws RollbackFailedError with operation 'unlink' when both unlink and recovery fail", async () => {
@@ -152,6 +155,11 @@ describe("VaultSyncEngine rollback failure error handling", () => {
     const mockGraph = new LinkGraph();
     const syncEngine = new VaultSyncEngine(mockTargetEngine, mockGraph);
 
+    // The byte-restore path (rm of the never-existed file) is forced to fail
+    // so the rollback itself fails and surfaces a RollbackFailedError.
+    const { fs: fsSeam } = await import("../../src/utils/fs.js");
+    const rmSpy = vi.spyOn(fsSeam, "rm").mockRejectedValue(new Error("Recovery rm failed"));
+
     let caughtError: unknown;
     try {
       await syncEngine.unlinkAgent("my-agent", {
@@ -160,6 +168,8 @@ describe("VaultSyncEngine rollback failure error handling", () => {
       });
     } catch (err) {
       caughtError = err;
+    } finally {
+      rmSpy.mockRestore();
     }
 
     expect(caughtError).toBeInstanceOf(RollbackFailedError);

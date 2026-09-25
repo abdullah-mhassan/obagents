@@ -23,12 +23,13 @@ export function createUnlinkCommand(): Command {
     )
     .option("--all", "Unlink from every target this agent is currently linked to in the current project.", false)
 
+    .option("-p, --project <path>", "Project directory to unlink from. Defaults to the current directory; a subdirectory resolves to its ancestor project root.")
     .option("--dry-run", "Show what would be cleaned without making changes.", false)
     .action(
-      runCommand(async (providedAgent: string | undefined, options: { target?: string | string[]; all?: boolean; dryRun?: boolean }) => {
+      runCommand(async (providedAgent: string | undefined, options: { target?: string | string[]; all?: boolean; dryRun?: boolean; project?: string }) => {
         const agent = sanitizeName(providedAgent ?? (await selectAgent("Select an agent to unlink:")));
 
-        const parsedTargets = parseTargetOption(options.target);
+        const parsedTargets = parseTargetOption(options.target, listUnlinkTargets());
         if (parsedTargets && options.all) {
           fail("--target and --all are mutually exclusive.");
         }
@@ -37,7 +38,7 @@ export function createUnlinkCommand(): Command {
         if (parsedTargets) {
           targets = parsedTargets;
         } else if (options.all) {
-          const projectDir = resolveCanonicalProjectDir(process.cwd());
+          const projectDir = resolveCanonicalProjectDir(options.project ?? process.cwd());
           targets = await vaultSyncEngine.getTargetsForAgent(agent, projectDir);
           if (targets.length === 0) {
             fail(`Agent "${agent}" has no linked targets to unlink.`);
@@ -58,6 +59,7 @@ export function createUnlinkCommand(): Command {
           const outcome = await vaultSyncEngine.unlinkAgent(agent, {
             targets,
             dryRun: options.dryRun,
+            projectDir: options.project,
           });
 
           for (const { key } of outcome.results) {

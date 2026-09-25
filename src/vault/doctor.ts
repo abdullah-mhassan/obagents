@@ -577,7 +577,20 @@ export async function repairLinkGraphLocked(
       if (!isAgentKnown(snapshot, agent)) continue; // Dangling: dropped below.
       const key = edgeKey(agent, dir);
       if (!edges.has(key)) {
-        edges.set(key, { agent, projectDir: dir, targets: [] });
+        // Project-only listing with no agent-side edge and no known targets:
+        // minting an empty-target edge would pass `checkLinkGraph` while
+        // `sync` sees zero targets (a ghost edge). Drop the listing so the
+        // operator re-links explicitly instead of trusting a hollow edge.
+        // (Interrupted operations with real targets are rolled forward from
+        // the intent record above, before this union rule runs.)
+        await projectVault.updateProjectConfig(dir, (current) => ({
+          ...current,
+          linkedAgents: current.linkedAgents.filter((a) => a !== agent),
+          activeAgent: current.activeAgent === agent ? undefined : current.activeAgent,
+        }));
+        fixed.push(
+          `Project Config in ${dir} drops "${agent}" (listed without an agent-side edge and no recoverable targets; re-link to restore).`,
+        );
       }
     }
   }

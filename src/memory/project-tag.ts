@@ -27,6 +27,8 @@ export const GLOBAL_PROJECT_HASH = "__global__";
  * are guaranteed identical outputs.
  */
 const scopeCache = new Map<string, string>();
+/** Bound the scope cache so attacker-controlled project strings cannot leak memory. */
+const SCOPE_CACHE_MAX = 1000;
 
 /**
  * Canonical Project identity for episode tags and scope matches.
@@ -44,6 +46,10 @@ export function normalizeScope(project: string): string {
   if (cached !== undefined) return cached;
   const normalized =
     project === GLOBAL_PROJECT_TAG ? project : normalizeProjectPath(project);
+  if (scopeCache.size >= SCOPE_CACHE_MAX) {
+    const oldest = scopeCache.keys().next();
+    if (!oldest.done) scopeCache.delete(oldest.value);
+  }
   scopeCache.set(project, normalized);
   return normalized;
 }
@@ -56,7 +62,7 @@ export function normalizeScope(project: string): string {
  * projectMatchClause choke points, so this helper must not double-normalize.
  */
 export function toScope(project: string | undefined): string {
-  return project ?? GLOBAL_PROJECT_TAG;
+  return project ? project : GLOBAL_PROJECT_TAG;
 }
 
 export function encodeProjectTag(type: string, project: string): string {

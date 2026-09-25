@@ -35,39 +35,43 @@ export async function pruneStaleEpisodes(
   const days = options.days ?? DEFAULT_TOOL_CALL_RETENTION_DAYS;
   const dryRun = options.dryRun ?? false;
 
-  const ownsDb = !options.db;
-  const db = options.db ?? openDatabase({ agentName });
-
-  // Scoped prune: reuse the tag layer's project matcher and the shared
-  // user/run matcher so prune filtering matches exactly what the archival
-  // marker covers. Absent scope means agent-wide (explicit maintenance).
-  // Bare columns serve the unaliased stale-tool-call query; `e.`-qualified
-  // columns serve the aliased superseded query. Params are identical.
-  let bareProjectClause = "";
-  let aliasedProjectClause = "";
-  let projectParams: string[] = [];
-  let bareScopeClause = "";
-  let aliasedScopeClause = "";
-  let scopeParams: string[] = [];
-  if (options.scope !== undefined) {
-    // Ticket 03: dry-run paths must not trigger backfill writes. Scoped reads
-    // use the strict hybrid/fast clause; the dry-run guard below skips all
-    // mutations including opportunistic migration.
-    const barePm = scopedStrictClause(db, toScope(options.scope.project));
-    bareProjectClause = barePm.clause;
-    const aliasedPm = scopedStrictClause(db, toScope(options.scope.project), "e");
-    aliasedProjectClause = aliasedPm.clause;
-    projectParams = barePm.params;
-    const bareSm = scopeMatchClauses(options.scope);
-    bareScopeClause = bareSm.clause;
-    const aliasedSm = scopeMatchClauses(options.scope, "e");
-    aliasedScopeClause = aliasedSm.clause;
-    scopeParams = bareSm.params;
-  }
+  let ownsDb = false;
+  let db: DatabaseType | undefined;
 
   try {
+    ownsDb = !options.db;
+    db = options.db ?? openDatabase({ agentName });
+    const store = db;
+
+    // Scoped prune: reuse the tag layer's project matcher and the shared
+    // user/run matcher so prune filtering matches exactly what the archival
+    // marker covers. Absent scope means agent-wide (explicit maintenance).
+    // Bare columns serve the unaliased stale-tool-call query; `e.`-qualified
+    // columns serve the aliased superseded query. Params are identical.
+    let bareProjectClause = "";
+    let aliasedProjectClause = "";
+    let projectParams: string[] = [];
+    let bareScopeClause = "";
+    let aliasedScopeClause = "";
+    let scopeParams: string[] = [];
+    if (options.scope !== undefined) {
+      // Ticket 03: dry-run paths must not trigger backfill writes. Scoped reads
+      // use the strict hybrid/fast clause; the dry-run guard below skips all
+      // mutations including opportunistic migration.
+      const barePm = scopedStrictClause(store, toScope(options.scope.project));
+      bareProjectClause = barePm.clause;
+      const aliasedPm = scopedStrictClause(store, toScope(options.scope.project), "e");
+      aliasedProjectClause = aliasedPm.clause;
+      projectParams = barePm.params;
+      const bareSm = scopeMatchClauses(options.scope);
+      bareScopeClause = bareSm.clause;
+      const aliasedSm = scopeMatchClauses(options.scope, "e");
+      aliasedScopeClause = aliasedSm.clause;
+      scopeParams = bareSm.params;
+    }
+
     // 1. Identify stale tool-call episodes older than retention period
-    const staleToolCalls = db
+    const staleToolCalls = store
       .prepare(
         `SELECT id FROM episodes
          WHERE agent_name = ?
@@ -81,7 +85,7 @@ export async function pruneStaleEpisodes(
     // `archived_by` column is written by `consolidateMemory` itself, so only
     // rows actually covered by a consolidation are pruned — never rows that
     // happen to be followed by an unrelated consolidation.
-    const supersededEpisodes = db
+    const supersededEpisodes = store
       .prepare(
         `SELECT e.id FROM episodes e
          WHERE e.agent_name = ?
@@ -101,11 +105,13 @@ export async function pruneStaleEpisodes(
         ...supersededEpisodes.map((r) => r.id),
       ];
 
-      const deleteTx = db.transaction((ids: number[]) => {
-        const clearFkStmt = db.prepare("UPDATE episodes SET supersedes = NULL WHERE supersedes = ?");
-        const stmt = db.prepare("DELETE FROM episodes WHERE id = ?");
+      const deleteTx = store.transaction((ids: number[]) => {
+        const clearFkStmt = store.prepare("UPDATE episodes SET supersedes = NULL WHERE supersedes = ?");
+        const clearArchivedStmt = store.prepare("UPDATE episodes SET archived_by = NULL WHERE archived_by = ?");
+        const stmt = store.prepare("DELETE FROM episodes WHERE id = ?");
         for (const id of ids) {
           clearFkStmt.run(id);
+          clearArchivedStmt.run(id);
           stmt.run(id);
         }
       });
@@ -113,8 +119,8 @@ export async function pruneStaleEpisodes(
       deleteTx(idsToDelete);
 
       // Keep episodes.jsonl mirror in sync if not in-memory DB
-      if (db.name !== ":memory:" && db.name !== "") {
-        await rebuildJsonlFromDb(agentName, { db });
+      if (store.name !== ":memory:" && store.name !== "") {
+        await rebuildJsonlFromDb(agentName, { db: store });
       }
     }
 
@@ -125,7 +131,7 @@ export async function pruneStaleEpisodes(
     };
   } finally {
     if (ownsDb) {
-      db.close();
+      db?.close();
     }
   }
 }

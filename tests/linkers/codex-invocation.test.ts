@@ -51,6 +51,18 @@ function spawnExited(code: number): EventEmitter {
   return <EventEmitter & { stderr: unknown }>child;
 }
 
+function spawnExitedWithStderr(code: number, stderrText: string): EventEmitter {
+  const child = new EventEmitter();
+  (child as any).stdout = null;
+  (child as any).stderr = {
+    [Symbol.asyncIterator]: async function* () {
+      yield Buffer.from(stderrText);
+    },
+  };
+  queueMicrotask(() => child.emit("exit", code));
+  return <EventEmitter & { stderr: unknown }>child;
+}
+
 describe("codex mapper external invocation", () => {
   beforeEach(() => {
     useMemoryFileSystem();
@@ -129,13 +141,51 @@ describe("codex mapper external invocation", () => {
 
   it("treats an already-absent codex entry as a successful unlink", async () => {
     const context = createFakeContext("dev-agent", PROJECT);
-    // Every codex invocation fails (no binary / no entry): remove probes with
-    // `mcp get`, which also fails, so unlink resolves without throwing.
-    spawnMock.mockImplementation(() => spawnExited(1) as any);
+    // remove fails; the follow-up `mcp get` reports the entry as not
+    // registered, so unlink resolves without throwing.
+    spawnMock.mockImplementation(((...callArgs: unknown[]) => {
+      const args = callArgs[1] as string[];
+      if (args[0] === "mcp" && args[1] === "get") {
+        return spawnExitedWithStderr(1, "No MCP server registered under that name") as any;
+      }
+      return spawnExited(1) as any;
+    }) as typeof spawn);
 
     await expect(
       codexMapper.remove(context, { agentName: "dev-agent" }),
     ).resolves.toEqual({ cleaned: expect.any(Boolean) });
+  });
+
+  it("surfaces the removal failure when the probe cannot confirm absence", async () => {
+    const context = createFakeContext("dev-agent", PROJECT);
+    // remove fails and the follow-up `mcp get` fails for infrastructure
+    // reasons (not a missing binary, not a not-found entry): the outcome is
+    // unknown, so unlink rejects instead of reporting a success it cannot
+    // prove.
+    spawnMock.mockImplementation(() => {
+      const child = new EventEmitter();
+      setImmediate(() => child.emit("error", new Error("socket hang up")));
+      return child as any;
+    });
+
+    await expect(
+      codexMapper.remove(context, { agentName: "dev-agent" }),
+    ).rejects.toThrow(/Codex MCP removal failed/);
+  });
+
+  it("skips codex removal with a warning when the CLI is not installed", async () => {
+    const warningSpy = vi.spyOn(logger, "warning").mockImplementation(() => {});
+    const context = createFakeContext("dev-agent", PROJECT);
+    spawnMock.mockImplementation(() => {
+      const child = new EventEmitter();
+      setImmediate(() => child.emit("error", new Error("spawn codex ENOENT")));
+      return child as any;
+    });
+
+    await expect(
+      codexMapper.remove(context, { agentName: "dev-agent" }),
+    ).resolves.toEqual({ cleaned: expect.any(Boolean) });
+    expect(warningSpy).toHaveBeenCalledWith(expect.stringContaining("not available"));
   });
 
   it("executes no external command under dry-run", async () => {

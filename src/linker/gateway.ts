@@ -12,7 +12,7 @@ import { getAgentMcpConfig } from "./engine.js";
 import { adapters } from "./adapters/mcp.js";
 import { runCodexMcp, removeCodexRegistration } from "./mappers/declarations.js";
 import { codexMcpArgs } from "./codex-cli.js";
-import { resolve } from "node:path";
+import { projectVault } from "../vault/project.js";
 
 export interface GatewayStatusItem {
   key: SupportedTarget;
@@ -30,7 +30,7 @@ export async function installGateway(options?: GatewayInstallOptions): Promise<{
   const installed: string[] = [];
   const errors: string[] = [];
   const bin = resolveBinaryCommand();
-  const dir = resolve(options?.projectDir ?? process.cwd());
+  const dir = projectVault.resolveCanonicalProjectDir(options?.projectDir ?? process.cwd());
   // The same shared definition link and diff use: this project's per-project
   // entry, pinned to its directory. Gateway install and diff --fix therefore
   // converge instead of ping-ponging the pin.
@@ -47,8 +47,8 @@ export async function installGateway(options?: GatewayInstallOptions): Promise<{
     if (descriptor.key === "codex") {
       if (!options?.dryRun) {
         try {
-          const args = await codexMcpArgs(["mcp", "add", expected.name!, "--", bin, ...expected.args]);
-          await runCodexMcp(args);
+          const args = await codexMcpArgs(["mcp", "add", expected.name!, "--", bin, ...expected.args], dir);
+          await runCodexMcp(args, dir);
           // Best-effort: retire the pre-per-project bare entry, which would
           // otherwise keep routing sessions to an unpinned gateway.
           try {
@@ -104,7 +104,7 @@ export async function installGateway(options?: GatewayInstallOptions): Promise<{
 export async function uninstallGateway(options?: GatewayInstallOptions): Promise<{ uninstalled: string[]; errors: string[] }> {
   const uninstalled: string[] = [];
   const errors: string[] = [];
-  const dir = resolve(options?.projectDir ?? process.cwd());
+  const dir = projectVault.resolveCanonicalProjectDir(options?.projectDir ?? process.cwd());
   const expected = getAgentMcpConfig("gateway", dir);
 
   for (const descriptor of DESCRIPTORS) {
@@ -154,9 +154,10 @@ export async function uninstallGateway(options?: GatewayInstallOptions): Promise
           action: "unlink",
           dryRun: options?.dryRun,
           serverName: expected.name,
-          // Explicit uninstall intent: also clear the legacy bare entry from
-          // pre-per-project versions, whatever it points at.
-          retireLegacyBare: "all",
+          // Explicit uninstall intent, but only our own wiring: "managed"
+          // retires the legacy bare entry when it looks like ours and
+          // preserves a foreign user server that happens to share the name.
+          retireLegacyBare: "managed",
         });
         uninstalled.push(descriptor.key);
       } catch (err) {
@@ -171,7 +172,7 @@ export async function uninstallGateway(options?: GatewayInstallOptions): Promise
 }
 
 export async function getGatewayStatus(projectDir?: string): Promise<GatewayStatusItem[]> {
-  const dir = resolve(projectDir ?? process.cwd());
+  const dir = projectVault.resolveCanonicalProjectDir(projectDir ?? process.cwd());
   // One shared definition with link and diff: gateway status checks this
   // project's per-project entry, so the two commands always agree.
   const expected = getAgentMcpConfig("gateway", dir);
