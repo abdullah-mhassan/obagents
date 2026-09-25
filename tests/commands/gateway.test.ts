@@ -31,6 +31,18 @@ function spawnExited(code: number): EventEmitter {
   return <EventEmitter & { stdout: unknown }>child;
 }
 
+function spawnExitedWithStdout(code: number, stdoutText: string): EventEmitter {
+  const child = new EventEmitter();
+  (child as any).stdout = {
+    [Symbol.asyncIterator]: async function* () {
+      yield Buffer.from(stdoutText);
+    },
+  };
+  (child as any).stderr = null;
+  queueMicrotask(() => child.emit("exit", code));
+  return <EventEmitter & { stdout: unknown }>child;
+}
+
 describe("obagents gateway commands & global registration", () => {
   beforeEach(async () => {
       useMemoryFileSystem();
@@ -82,8 +94,16 @@ describe("obagents gateway commands & global registration", () => {
     );
   });
 
-  it("uninstallGateway removes user-level MCP entries across global-capable tools", async () => {
-    spawnMock.mockImplementation(() => spawnExited(0) as any);
+  it("uninstallGateway removes user-level MCP entries across global-capable tools", async () => {    // The legacy bare-entry probe (`mcp get obagents`) reports wiring we
+    // wrote, so managed-only retirement removes it after the per-project
+    // entry.
+    spawnMock.mockImplementation(((...callArgs: unknown[]) => {
+      const args = callArgs[1] as string[];
+      if (args[0] === "mcp" && args[1] === "get" && args[2] === "obagents") {
+        return spawnExitedWithStdout(0, JSON.stringify({ command: "obagents", args: ["serve"] })) as any;
+      }
+      return spawnExited(0) as any;
+    }) as typeof spawn);
 
     const projectDir = "/virtual/project";
     const expected = getAgentMcpConfig("gateway", projectDir);
@@ -273,5 +293,60 @@ describe("obagents gateway commands & global registration", () => {
     expect(
       JSON.parse(await fs.readFile(pathResolver.getCursorMcpPath(), "utf8")).mcpServers[expected.name!],
     ).toBeDefined();
+  });
+
+  it("gateway install preserves a foreign bare Codex entry while retiring a managed one", async () => {
+    const projectDir = "/virtual/project";
+    const routeForeign = ((...callArgs: unknown[]) => {
+      const args = callArgs[1] as string[];
+      if (args[0] === "mcp" && args[1] === "get" && args[2] === "obagents") {
+        return spawnExitedWithStdout(
+          0,
+          JSON.stringify({ command: "/usr/bin/my-server", args: ["--port", "8080"] }),
+        ) as any;
+      }
+      return spawnExited(0) as any;
+    }) as typeof spawn;
+
+    spawnMock.mockImplementation(routeForeign);
+    const { installed, errors } = await installGateway({ projectDir });
+    expect(errors).toHaveLength(0);
+    expect(installed).toContain("codex");
+    // The foreign bare entry survived: probed, never removed.
+    expect(spawnMock).toHaveBeenCalledWith(
+      "codex",
+      ["mcp", "get", "obagents", "--scope", "user"],
+      expect.anything(),
+    );
+    expect(
+      spawnMock.mock.calls.some((c) => (c[1] as string[])[1] === "remove" && (c[1] as string[])[2] === "obagents"),
+    ).toBe(false);
+  });
+
+  it("gateway uninstall preserves a foreign bare Codex entry", async () => {
+    const projectDir = "/virtual/project";
+    spawnMock.mockImplementation(((...callArgs: unknown[]) => {
+      const args = callArgs[1] as string[];
+      if (args[0] === "mcp" && args[1] === "get" && args[2] === "obagents") {
+        return spawnExitedWithStdout(
+          0,
+          JSON.stringify({ command: "/usr/bin/my-server", args: ["--port", "8080"] }),
+        ) as any;
+      }
+      return spawnExited(0) as any;
+    }) as typeof spawn);
+
+    const { uninstalled, errors } = await uninstallGateway({ projectDir });
+    expect(errors).toHaveLength(0);
+    expect(uninstalled).toContain("codex");
+    // The per-project entry was removed; the foreign bare entry survived.
+    expect(spawnMock).toHaveBeenCalledWith(
+      "codex",
+      ["mcp", "get", "obagents", "--scope", "user"],
+      expect.anything(),
+    );
+    expect(
+      spawnMock.mock.calls.some((c) => (c[1] as string[])[1] === "remove" && (c[1] as string[])[2] === "obagents"),
+    ).toBe(false);
   });
 });

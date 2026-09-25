@@ -98,13 +98,45 @@ export async function runCodexMcp(
 }
 
 /**
+ * Whether a `codex mcp get` failure diagnostic means "already absent".
+ * Anchored to registry phrasing only: the diagnostic must name the
+ * server/entry/registration alongside an absence word. Transient failures
+ * ("no response", "socket hang up", timeouts, connection errors) never match,
+ * so they are never misclassified as already-absent success — the outcome
+ * stays unknown and the original removal failure surfaces instead.
+ */
+export function isCodexAbsenceDiagnostic(text: string): boolean {
+  return (
+    /\bno\s+(such\s+)?(mcp\s+)?servers?\b/i.test(text) ||
+    /\bunknown\s+(mcp\s+)?servers?\b/i.test(text) ||
+    /\bservers?\b[^.]{0,60}\b(not\s+found|does\s+not\s+exist|not\s+registered|is\s+not\s+registered|missing|absent)\b/i.test(
+      text,
+    ) ||
+    /\b(entr|registration)[a-z]*\b[^.]{0,60}\b(not\s+found|does\s+not\s+exist|missing|absent|unknown)\b/i.test(
+      text,
+    )
+  );
+}
+
+/**
+ * Whether an error means the `codex` binary itself is missing. Uses the
+ * process spawn error code — never a message substring — so stderr that
+ * mentions ENOENT for other reasons (a helper failing to find its own
+ * resource) does not mask orphan entries as "nothing to remove".
+ */
+function isMissingCodexBinaryError(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === "ENOENT";
+}
+
+/**
  * Remove one Codex MCP registration, treating "already absent" as success:
  * when `remove` fails, a follow-up `get` distinguishes a missing entry
- * (resolve cleanly) from a real removal failure (rethrow). A `get` that
+ * (resolve cleanly) from a real removal failure (rethrow, preserving BOTH
+ * the remove diagnostic and the follow-up get diagnostic). A `get` that
  * fails for infrastructure reasons (transient spawn error) must NOT mask the
- * original removal failure — except a missing `codex` binary (ENOENT), where
- * there is nothing this host can remove or verify: warn and continue so
- * unlinking does not fail purely for lacking an external CLI.
+ * original removal failure — except a missing `codex` binary (spawn ENOENT
+ * error code), where there is nothing this host can remove or verify: warn
+ * and continue so unlinking does not fail purely for lacking an external CLI.
  */
 export async function removeCodexRegistration(serverName: string, projectDir: string): Promise<void> {
   let removeError: unknown;
@@ -116,7 +148,7 @@ export async function removeCodexRegistration(serverName: string, projectDir: st
     removeError = err;
   }
   const message = removeError instanceof Error ? removeError.message : String(removeError);
-  if (/ENOENT/.test(message)) {
+  if (isMissingCodexBinaryError(removeError)) {
     logger.warning(`Codex CLI not available; skipping removal of "${serverName}".`);
     return;
   }
@@ -125,23 +157,58 @@ export async function removeCodexRegistration(serverName: string, projectDir: st
     await runCodexMcp(getArgs, projectDir);
   } catch (getErr) {
     const getMsg = getErr instanceof Error ? getErr.message : String(getErr);
-    // Only an absence-shaped `get` failure means "already absent": `mcp get`
-    // reports a missing entry with negation phrasing ("No server ...", "not
-    // found", ...). Anything else (transient errors) leaves the removal
-    // outcome unknown, so surface the original removal error instead of a
-    // success.
-    if (/\bno\b|\bnot\b|missing|absent|unknown|does not exist/i.test(getMsg)) {
+    // Only an absence-shaped `get` failure means "already absent" (anchored
+    // registry phrasing — see isCodexAbsenceDiagnostic). Anything else
+    // (transient errors) leaves the removal outcome unknown, so surface the
+    // original removal error instead of a success.
+    if (isCodexAbsenceDiagnostic(getMsg)) {
       return;
     }
-    if (/ENOENT/.test(getMsg)) {
+    if (isMissingCodexBinaryError(getErr)) {
       logger.warning(`Codex CLI not available; skipping removal of "${serverName}".`);
       return;
     }
-    logger.error(`Codex MCP removal failed: ${message}`);
-    throw new Error(`Codex MCP removal failed: ${message}`);
+    const both = `Codex MCP removal failed: ${message}; verification also failed: ${getMsg}`;
+    logger.error(both);
+    throw new Error(both);
   }
-  logger.error(`Codex MCP removal failed: ${message}`);
-  throw new Error(`Codex MCP removal failed: ${message}`);
+  const both = `Codex MCP removal failed: ${message}; verification showed the entry is still registered`;
+  logger.error(both);
+  throw new Error(both);
+}
+
+/**
+ * Best-effort retirement of the legacy bare `obagents` Codex entry, managed
+ * only: the entry is removed solely when `mcp get` shows wiring we wrote
+ * (our binary or a `serve` invocation). A foreign user server that happens
+ * to share the name is preserved with a warning, an already-absent entry
+ * resolves cleanly, and a transient probe failure preserves the entry rather
+ * than removing blind. Never throws for preservation outcomes; only a
+ * genuine removal failure propagates (callers already treat this as
+ * best-effort and warn).
+ */
+export async function retireCodexBareEntry(projectDir: string, ourCommand: string): Promise<void> {
+  let listing: string;
+  try {
+    const getArgs = await codexMcpArgs(["mcp", "get", "obagents"], projectDir);
+    listing = await runCodexCapture(getArgs, projectDir);
+  } catch (err) {
+    if (isMissingCodexBinaryError(err)) {
+      logger.warning(`Codex CLI not available; skipping retirement of the legacy "obagents" entry.`);
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isCodexAbsenceDiagnostic(msg)) return; // Already absent: nothing to retire.
+    logger.warning(
+      `Legacy Codex MCP entry "obagents" could not be verified (${msg}); preserving entry.`,
+    );
+    return;
+  }
+  if (listing.includes(ourCommand) || /(^|[\s"'])serve([\s"']|$)/m.test(listing)) {
+    await removeCodexRegistration("obagents", projectDir);
+    return;
+  }
+  logger.warning(`Legacy Codex MCP entry "obagents" detected in Codex configuration. Preserving entry.`);
 }
 
 export const DESCRIPTORS: MapperDescriptor[] = [
@@ -271,9 +338,11 @@ export const DESCRIPTORS: MapperDescriptor[] = [
       const serverName = getProjectMcpServerName(projectDir);
       await removeCodexRegistration(serverName, projectDir);
       // Best-effort: retire the pre-per-project bare entry older versions
-      // registered. A failure here must not fail the unlink itself.
+      // registered — managed entries only, so a foreign user server that
+      // happens to share the name survives. A failure here must not fail the
+      // unlink itself.
       try {
-        await removeCodexRegistration("obagents", projectDir);
+        await retireCodexBareEntry(projectDir, resolveBinaryCommand());
       } catch (err) {
         logger.warning(
           `Legacy Codex MCP entry "obagents" could not be removed: ${err instanceof Error ? err.message : String(err)}`,

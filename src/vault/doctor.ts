@@ -711,13 +711,34 @@ export async function repairLinkGraphLocked(
         // operator re-links explicitly instead of trusting a hollow edge.
         // (Interrupted operations with real targets are rolled forward from
         // the intent record above, before this union rule runs.)
-        await projectVault.updateProjectConfig(dir, (current) => ({
-          ...current,
-          linkedAgents: current.linkedAgents.filter((a) => a !== agent),
-          activeAgent: current.activeAgent === agent ? undefined : current.activeAgent,
-        }));
+        let promoted: string | undefined;
+        try {
+          await projectVault.updateProjectConfig(dir, (current) => {
+            const remaining = current.linkedAgents.filter((a) => a !== agent);
+            // Unlink semantics: when siblings remain, promote the first
+            // runnable one to Active Runtime Agent so the project keeps a
+            // runnable agent; only an emptied Roster clears it. A non-runnable
+            // remainder (unknown/invalid) never promotes.
+            let activeAgent = current.activeAgent;
+            if (current.activeAgent === agent) {
+              promoted = remaining.find((a) => isAgentKnown(snapshot, a));
+              activeAgent = promoted;
+            }
+            return { ...current, linkedAgents: remaining, activeAgent };
+          });
+        } catch (err) {
+          // One unparseable Project never aborts the remaining repair or the
+          // Registry recomputation below: report and move on. Same unreadable
+          // file for every ghost agent in this dir — skip the rest of it.
+          if (!(err instanceof CorruptStoreError)) throw err;
+          fixed.push(
+            `Project Config in ${dir} is unreadable; skipped ghost-edge pruning for "${agent}" and remaining agents in this project (manual triage required).`,
+          );
+          break;
+        }
         fixed.push(
-          `Project Config in ${dir} drops "${agent}" (listed without an agent-side edge and no recoverable targets; re-link to restore).`,
+          `Project Config in ${dir} drops "${agent}" (listed without an agent-side edge and no recoverable targets; re-link to restore).` +
+            (promoted !== undefined ? ` Active agent promoted to "${promoted}".` : ""),
         );
       }
     }
@@ -731,31 +752,61 @@ export async function repairLinkGraphLocked(
     if (snapshot.corruptPaths.has(dir)) continue;
     const dangling = config.linkedAgents.filter((a) => !isAgentKnown(snapshot, a));
     if (dangling.length === 0) continue;
-    await projectVault.updateProjectConfig(dir, (current) => ({
-      ...current,
-      linkedAgents: current.linkedAgents.filter((a) => !dangling.includes(a)),
-      activeAgent:
-        current.activeAgent !== undefined && dangling.includes(current.activeAgent)
-          ? undefined
-          : current.activeAgent,
-    }));
+    // Promote a fallback Active Runtime Agent when a dangling active agent
+    // is dropped but siblings remain (unlink semantics). Remaining entries
+    // are known by construction (dangling = !isAgentKnown), so the first
+    // remainder is runnable.
+    try {
+      await projectVault.updateProjectConfig(dir, (current) => {
+        const remaining = current.linkedAgents.filter((a) => !dangling.includes(a));
+        let activeAgent = current.activeAgent;
+        if (activeAgent !== undefined && dangling.includes(activeAgent)) {
+          activeAgent = remaining.length > 0 ? remaining[0] : undefined;
+        }
+        return { ...current, linkedAgents: remaining, activeAgent };
+      });
+    } catch (err) {
+      if (!(err instanceof CorruptStoreError)) throw err;
+      fixed.push(
+        `Project Config in ${dir} is unreadable; skipped dropping unknown agent(s) [${dangling.join(", ")}] (manual triage required).`,
+      );
+      continue;
+    }
     fixed.push(
       `Project Config in ${dir} drops unknown agent(s) [${dangling.join(", ")}].`,
     );
   }
 
-  // The active agent must be in the project's Roster; otherwise clear it so
-  // an explicit `activate` chooses the replacement.
+  // The active agent must be in the project's Roster; otherwise promote a
+  // fallback sibling (unlink semantics) or clear it so an explicit `activate`
+  // chooses the replacement. Guards on fresh `current` state — not the stale
+  // pre-repair snapshot — so a promotion written by an earlier phase is never
+  // overwritten back to undefined.
   for (const [dir, config] of snapshot.projects) {
     if (snapshot.corruptPaths.has(dir)) continue;
     const active = config.activeAgent;
     if (active === undefined) continue;
     const remaining = config.linkedAgents.filter((a) => isAgentKnown(snapshot, a));
     if (!remaining.includes(active)) {
-      await projectVault.updateProjectConfig(dir, (current) => ({
-        ...current,
-        activeAgent: undefined,
-      }));
+      try {
+        await projectVault.updateProjectConfig(dir, (current) => {
+          if (current.activeAgent === undefined || current.linkedAgents.includes(current.activeAgent)) {
+            return current;
+          }
+          const freshRemaining = current.linkedAgents.filter((a) => isAgentKnown(snapshot, a));
+          if (freshRemaining.includes(current.activeAgent)) return current;
+          return {
+            ...current,
+            activeAgent: freshRemaining.length > 0 ? freshRemaining[0] : undefined,
+          };
+        });
+      } catch (err) {
+        if (!(err instanceof CorruptStoreError)) throw err;
+        fixed.push(
+          `Project Config in ${dir} is unreadable; skipped clearing its dangling active agent "${active}" (manual triage required).`,
+        );
+        continue;
+      }
       fixed.push(`Project Config in ${dir} clears its dangling active agent "${active}".`);
     }
   }

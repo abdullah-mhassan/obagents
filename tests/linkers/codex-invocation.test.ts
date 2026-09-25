@@ -51,6 +51,18 @@ function spawnExited(code: number): EventEmitter {
   return <EventEmitter & { stderr: unknown }>child;
 }
 
+function spawnExitedWithStdout(code: number, stdoutText: string): EventEmitter {
+  const child = new EventEmitter();
+  (child as any).stdout = {
+    [Symbol.asyncIterator]: async function* () {
+      yield Buffer.from(stdoutText);
+    },
+  };
+  (child as any).stderr = null;
+  queueMicrotask(() => child.emit("exit", code));
+  return <EventEmitter & { stderr: unknown }>child;
+}
+
 function spawnExitedWithStderr(code: number, stderrText: string): EventEmitter {
   const child = new EventEmitter();
   (child as any).stdout = null;
@@ -110,7 +122,16 @@ describe("codex mapper external invocation", () => {
   it("spawns codex mcp remove with the per-project server when unlinking the last agent", async () => {
     const agentName = "dev-agent";
     const context = createFakeContext(agentName, PROJECT);
-    spawnMock.mockImplementation(() => spawnExited(0) as any);
+    // The legacy bare-entry probe (`mcp get obagents`) reports wiring we
+    // wrote, so managed-only retirement removes it after the per-project
+    // entry.
+    spawnMock.mockImplementation(((...callArgs: unknown[]) => {
+      const args = callArgs[1] as string[];
+      if (args[0] === "mcp" && args[1] === "get" && args[2] === "obagents") {
+        return spawnExitedWithStdout(0, JSON.stringify({ command: "obagents", args: ["serve"] })) as any;
+      }
+      return spawnExited(0) as any;
+    }) as typeof spawn);
 
     await codexMapper.apply(context);
     spawnMock.mockClear();
@@ -178,7 +199,10 @@ describe("codex mapper external invocation", () => {
     const context = createFakeContext("dev-agent", PROJECT);
     spawnMock.mockImplementation(() => {
       const child = new EventEmitter();
-      setImmediate(() => child.emit("error", new Error("spawn codex ENOENT")));
+      // A real missing binary surfaces as a spawn error carrying the process
+      // error code (never a bare message substring).
+      const err = Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" });
+      setImmediate(() => child.emit("error", err));
       return child as any;
     });
 

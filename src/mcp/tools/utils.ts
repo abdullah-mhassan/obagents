@@ -48,24 +48,36 @@ export interface RegisterToolsOptions {
 const SKIP = new Set<string>(TOOL_CALL_LOG_SKIP);
 
 /** Credential-shaped fragments must never persist verbatim in episodes. */
-const SECRET_FRAGMENT = /(api[_-]?key|secret|token|password|passwd|bearer|authorization)\s*[:=]\s*\S+/gi;
+const SECRET_FRAGMENT =
+  /(["']?)(api[_-]?key|secret|passwd|password|bearer|authorization|token)\1\s*[:=]\s*(?:bearer\s+)?["']?[^\s"',;}]+["']?/gi;
 
 function scrubSecrets(text: string): string {
-  return text.replace(SECRET_FRAGMENT, "$1=[redacted]");
+  return text.replace(SECRET_FRAGMENT, "$2=[redacted]");
+}
+
+/**
+ * Whether a tool outcome carries the injection-screen refusal shape
+ * (`Blocked <context>: ...`). Anchored to the refusal shape — a bare
+ * "blocked" substring (e.g. "task blocked by dependency") is an ordinary
+ * outcome and must not trigger args redaction.
+ */
+function isRefusalOutcome(outcome: string): boolean {
+  return /\bblocked\s+[^\s:][^:]*:/i.test(outcome);
 }
 
 /**
  * Layer-1 capture: record non-self-documenting, state-changing tool calls as
  * `source: "tool-call"` episodes. Filtered and fail-safe.
  *
- * Data-safety redaction: a blocked outcome (case-insensitive `blocked`
- * match) means the args carried text the injection screen refused. Persisting
- * those args would store the very text the screen rejected, so the episode
- * records the outcome plus a hash and length of the args instead of the args
- * themselves. Success/error paths keep truncated args, scrubbed of
- * credential-shaped `key=value` fragments. `consolidate_agent` and
- * `learn_skill` stay logged for audit visibility; their rejections flow
- * through this redaction rather than a skip-list entry.
+ * Data-safety redaction: a refusal-shaped outcome (the injection screen's
+ * `Blocked <context>: ...` shape) means the args carried text the screen
+ * refused. Persisting those args would store the very text the screen
+ * rejected, so the episode records the outcome plus a hash and length of the
+ * args instead of the args themselves. Success/error paths keep truncated
+ * args; both args and outcomes are scrubbed of credential-shaped
+ * `key=value` fragments (including quoted JSON keys and bearer tokens).
+ * `consolidate_agent` and `learn_skill` stay logged for audit visibility;
+ * their rejections flow through this redaction rather than a skip-list entry.
  *
  * Deliberately NOT injection-screened here: tool-call episodes are an audit
  * trail of what the agent actually did, and legitimate tool text is routinely
@@ -85,19 +97,22 @@ export function logToolCall(
   if (SKIP.has(toolName)) return;
   try {
     const argsJson = JSON.stringify(args ?? {});
-    // Case-insensitive: any refusal wording (Blocked/blocked/BLOCKED, wrapped
-    // or not) redacts the args that carried the rejected text.
-    const truncated = /blocked/i.test(outcome)
+    // Anchored to the refusal shape: only the injection screen's
+    // `Blocked <context>: ...` outcome redacts the args that carried the
+    // rejected text. Ordinary outcomes that merely mention blocking keep
+    // their audit text.
+    const truncated = isRefusalOutcome(outcome)
       ? `redacted hash=${createHash("sha256").update(argsJson).digest("hex").slice(0, 12)} chars=${argsJson.length}`
       : scrubSecrets(
           argsJson.length > TOOL_CALL_ARGS_MAX_CHARS
             ? argsJson.slice(0, TOOL_CALL_ARGS_MAX_CHARS) + "…"
             : argsJson,
         );
+    const scrubbedOutcome = scrubSecrets(outcome);
     const project = toScope(projectDir);
     store.addEpisode({
       source: "tool-call",
-      content: `tool=${toolName} args=${truncated} outcome=${outcome}`,
+      content: `tool=${toolName} args=${truncated} outcome=${scrubbedOutcome}`,
       tags: encodeProjectTag("tool-call", project),
     });
   } catch {

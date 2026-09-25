@@ -10,7 +10,7 @@ import { DESCRIPTORS } from "./mappers/declarations.js";
 import { manageMcpConfig, parseJsonc, resolveBinaryCommand } from "./mcp.js";
 import { getAgentMcpConfig } from "./engine.js";
 import { adapters } from "./adapters/mcp.js";
-import { runCodexMcp, removeCodexRegistration } from "./mappers/declarations.js";
+import { runCodexMcp, removeCodexRegistration, retireCodexBareEntry } from "./mappers/declarations.js";
 import { codexMcpArgs } from "./codex-cli.js";
 import { projectVault } from "../vault/project.js";
 
@@ -50,9 +50,10 @@ export async function installGateway(options?: GatewayInstallOptions): Promise<{
           const args = await codexMcpArgs(["mcp", "add", expected.name!, "--", bin, ...expected.args], dir);
           await runCodexMcp(args, dir);
           // Best-effort: retire the pre-per-project bare entry, which would
-          // otherwise keep routing sessions to an unpinned gateway.
+          // otherwise keep routing sessions to an unpinned gateway — managed
+          // entries only, so a foreign user server survives.
           try {
-            await removeCodexRegistration("obagents", dir);
+            await retireCodexBareEntry(dir, bin);
           } catch (err) {
             logger.warning(
               `Legacy Codex MCP entry "obagents" could not be removed: ${err instanceof Error ? err.message : String(err)}`,
@@ -120,7 +121,7 @@ export async function uninstallGateway(options?: GatewayInstallOptions): Promise
         try {
           await removeCodexRegistration(expected.name!, dir);
           try {
-            await removeCodexRegistration("obagents", dir);
+            await retireCodexBareEntry(dir, resolveBinaryCommand());
           } catch (err) {
             logger.warning(
               `Legacy Codex MCP entry "obagents" could not be removed: ${err instanceof Error ? err.message : String(err)}`,

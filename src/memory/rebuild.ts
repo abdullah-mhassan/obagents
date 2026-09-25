@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseType } from "./db.js";
 import { openDatabase, getDbPath } from "./db.js";
 import type { Episode } from "./schema.js";
+import { isCorruptOrMissingStoreError } from "./schema.js";
 import { decodeProjectTag, projectHashForScope } from "./project-tag.js";
 import { getJsonlPath, enqueueJsonlJob } from "./jsonl.js";
 import { logger } from "../utils/logger.js";
@@ -112,17 +113,67 @@ export function rebuildDbFromJsonl(
   // to the destruction. The check only inspects the live store, so it opens
   // read-only: a verification pass must never write (WAL sidecars,
   // schema/migration side effects) to the database it is merely reading.
+  //
+  // Narrow catch: only a corrupt-or-missing live store is treated as empty
+  // (exactly the case rebuild exists to recover). A transient lock or IO
+  // failure rethrows — it must never bypass the force guard and destroy live
+  // Episodes, with or without --force.
   if (!options.inMemory && existsSync(dbPath)) {
-    const live = openDatabase({ agentName, path: dbPath, inMemory: false, readonly: true });
+    let maxLive: { m: number | null };
+    let live: DatabaseType | null = null;
+    // Move a file-level corrupt store aside so the writable recreate below
+    // starts fresh instead of hitting the same malformed header. Missing-table
+    // shapes need no move — schema recreation converges them.
+    const quarantineCorruptFile = (detail: string): void => {
+      try {
+        const backup = `${dbPath}.corrupt-${Date.now()}`;
+        try {
+          live?.close();
+        } catch {
+          // Best effort: the rename below still decides recovery.
+        }
+        live = null;
+        renameSync(dbPath, backup);
+        logger.warning(
+          `rebuild-db: live store unreadable (${detail}); moved corrupt file aside to ${backup} and restoring the mirror.`,
+        );
+      } catch {
+        // Rename race or permission: proceed — the writable open below
+        // either recreates or fails loudly with rebuild guidance.
+        logger.warning(
+          `rebuild-db: live store unreadable (${detail}); treating as empty and restoring the mirror.`,
+        );
+      }
+    };
+    // File-header corruption (malformed image, not-a-database) as opposed to
+    // a missing table/index inside an otherwise healthy file. Only the former
+    // needs the file moved aside; the latter recovers via schema recreation.
+    const isFileLevelCorruption = (err: unknown): boolean => {
+      const detail = err instanceof Error ? err.message : String(err);
+      return /database disk image is malformed/i.test(detail) || /file is not a database/i.test(detail);
+    };
     try {
-      let maxLive: { m: number | null };
+      live = openDatabase({ agentName, path: dbPath, inMemory: false, readonly: true });
+      // Readonly opens skip the writable busy_timeout: wait briefly on a
+      // writer-held lock (checkpoint/DDL) instead of aborting spuriously.
+      // A truly locked store still rethrows as transient below.
+      live.pragma("busy_timeout = 5000");
       try {
         maxLive = live
           .prepare("SELECT MAX(id) AS m FROM episodes")
           .get() as { m: number | null };
-      } catch {
-        // Corrupt or missing table is exactly the case rebuild exists to
-        // recover: treat the live store as empty and restore the mirror.
+      } catch (err) {
+        if (!isCorruptOrMissingStoreError(err)) throw err;
+        // A readonly handle can open a corrupt file and fail only on first
+        // read: quarantine now, or the writable open below aborts on the same
+        // header during its schema pragmas.
+        if (isFileLevelCorruption(err)) {
+          quarantineCorruptFile(err instanceof Error ? err.message : String(err));
+        } else {
+          logger.warning(
+            `rebuild-db: live store unreadable (${err instanceof Error ? err.message : String(err)}); treating as empty and restoring the mirror.`,
+          );
+        }
         maxLive = { m: null };
       }
       const maxMirror = episodes.reduce((max, ep) => Math.max(max, ep.id), 0);
@@ -138,8 +189,23 @@ export function rebuildDbFromJsonl(
             `--force set: Episodes newer than the mirror will be lost.`,
         );
       }
+    } catch (err) {
+      // The force guard only governs newer-Episodes destruction. A store that
+      // cannot even be opened for reading is corrupt-or-missing (recover) or
+      // transiently locked (rethrow) — never consent-by-force.
+      if (!isCorruptOrMissingStoreError(err)) throw err;
+      const detail = err instanceof Error ? err.message : String(err);
+      if (live === null) {
+        // Open itself failed (malformed header, not-a-database): the later
+        // writable open on the same path would hit the same header and abort.
+        quarantineCorruptFile(detail);
+      } else {
+        logger.warning(
+          `rebuild-db: live store unreadable (${detail}); treating as empty and restoring the mirror.`,
+        );
+      }
     } finally {
-      live.close();
+      live?.close();
     }
   }
 

@@ -88,6 +88,37 @@ import type { Database as DatabaseType } from "better-sqlite3";
 import { normalizeScope } from "./project-tag.js";
 
 /**
+ * Whether a store failure means "corrupt or missing — rebuild/recover" as
+ * opposed to "transient — rethrow and touch nothing". Only the shapes a
+ * rebuild exists to recover are classified recoverable:
+ *
+ * - SQLITE_CORRUPT / SQLITE_NOTADB (malformed image, not a database), plus
+ *   the same shapes surfaced as plain messages through wrappers;
+ * - SQLITE_ERROR naming a missing table or index (a store whose schema
+ *   objects were dropped or never created).
+ *
+ * Everything else — SQLITE_BUSY / SQLITE_LOCKED (transient locks), IO,
+ * FULL, READONLY, CANTOPEN, permission errors — is transient or
+ * environmental and must rethrow: treating those as empty would bypass the
+ * rebuild force guard and destroy live Episodes, or rebuild an index over a
+ * healthy locked store.
+ */
+export function isCorruptOrMissingStoreError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  if (typeof code === "string") {
+    if (code === "SQLITE_NOTADB" || code.startsWith("SQLITE_CORRUPT")) return true;
+    if (code === "SQLITE_ERROR" && /no such (table|index)/i.test(message)) return true;
+    if (code.startsWith("SQLITE_")) return false;
+    // Fall through to message patterns for non-SQLite wrapper codes.
+  }
+  if (/database disk image is malformed/i.test(message)) return true;
+  if (/file is not a database/i.test(message)) return true;
+  if (/no such (table|index)/i.test(message)) return true;
+  return false;
+}
+
+/**
  * Backfill bookkeeping keys (Ticket 02 seeds, Ticket 03 consumes) in the
  * `memory_meta` table: a resumable ordered-by-id cursor plus a completion
  * flag, so large Vaults can migrate across restarts.
@@ -223,6 +254,12 @@ export function executeSchema(db: DatabaseType): void {
     });
     tx();
   }
+  // Crash/corruption recovery: a store whose episodes table was dropped or
+  // recreated outside the migration loop (user_version already past the
+  // additive migrations) still needs the expand-contract columns before the
+  // contract indexes below reference them. The ADDs are idempotent, so this
+  // is a fixed point for healthy databases and a repair for hollow ones.
+  ensureAdditiveColumns(db);
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_supersedes ON episodes (supersedes)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_archived_by ON episodes (archived_by)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_episodes_user_id ON episodes (user_id)");
@@ -246,6 +283,50 @@ export function executeSchema(db: DatabaseType): void {
   if (!hasFts5Support(db)) {
     throw new Error("SQLite install lacks FTS5 support required by the Deep Memory Engine.");
   }
+}
+
+function columnNames(db: DatabaseType): Set<string> {
+  const cols = db.prepare("PRAGMA table_info(episodes)").all() as { name: string }[];
+  return new Set(cols.map((c) => c.name));
+}
+
+/**
+ * Idempotent expand-contract repair for the additive columns (v4/v6) plus
+ * the backfill bookkeeping table. Migrations run once per database via the
+ * version gate, so a hollow store — episodes table dropped or recreated
+ * after the gate already passed — would otherwise miss the columns the
+ * contract indexes reference. Running the ADDs unconditionally (guarded by
+ * existence, never by version) keeps healthy opens a no-op and makes
+ * missing-table recovery converge without a schema version bump.
+ */
+function ensureAdditiveColumns(db: DatabaseType): void {
+  const cols = columnNames(db);
+  if (cols.size === 0) return; // No episodes table at all; nothing to extend.
+  const add = (name: string, ddl: string): void => {
+    if (!cols.has(name)) {
+      try {
+        db.exec(ddl);
+      } catch (err) {
+        // Benign concurrent-open race: both pass the cols check, loser hits
+        // duplicate-column. Anything else is real and rethrows.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/duplicate column name/i.test(msg)) throw err;
+      }
+      cols.add(name);
+    }
+  };
+  add("supersedes", "ALTER TABLE episodes ADD COLUMN supersedes INTEGER REFERENCES episodes(id)");
+  add("archived_by", "ALTER TABLE episodes ADD COLUMN archived_by INTEGER REFERENCES episodes(id)");
+  add("user_id", "ALTER TABLE episodes ADD COLUMN user_id TEXT");
+  add("run_id", "ALTER TABLE episodes ADD COLUMN run_id TEXT");
+  add("metadata", "ALTER TABLE episodes ADD COLUMN metadata TEXT");
+  add("mirrored_in_prose", "ALTER TABLE episodes ADD COLUMN mirrored_in_prose INTEGER");
+  add("entry_type", "ALTER TABLE episodes ADD COLUMN entry_type TEXT");
+  add("project_hash", "ALTER TABLE episodes ADD COLUMN project_hash TEXT");
+  db.exec("CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY, value TEXT)");
+  const seed = db.prepare("INSERT OR IGNORE INTO memory_meta(key, value) VALUES (?, ?)");
+  seed.run(TYPED_SCOPE_BACKFILL_CURSOR_KEY, "0");
+  seed.run(TYPED_SCOPE_BACKFILL_COMPLETE_KEY, "0");
 }
 
 /**
@@ -293,7 +374,11 @@ function narrowUpdateTrigger(db: DatabaseType): void {
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'episodes_au'")
       .get() as { sql: string | null } | undefined;
     sql = row?.sql ?? null;
-  } catch {
+  } catch (err) {
+    // A corrupt-or-missing catalog means SCHEMA_SQL below recreates the
+    // trigger from scratch; a transient probe failure rethrows instead of
+    // silently keeping a legacy wide trigger.
+    if (!isCorruptOrMissingStoreError(err)) throw err;
     return;
   }
   if (sql === null) return; // No trigger yet; SCHEMA_SQL creates it.
@@ -305,21 +390,38 @@ function backfillFtsFromContent(db: DatabaseType): void {
   let maxEpisodes: number | null = null;
   try {
     maxEpisodes = (db.prepare("SELECT MAX(id) AS m FROM episodes").get() as { m: number | null }).m;
-  } catch {
-    // Missing/corrupt table: migrations below recreate it; the FTS probe
-    // cannot run before the content table exists.
+  } catch (err) {
+    // Corrupt-or-missing table: migrations below recreate it; the FTS probe
+    // cannot run before the content table exists. Anything else (a transient
+    // lock or IO failure) rethrows — the open must fail loudly instead of
+    // silently skipping the index backfill over a healthy locked store.
+    if (!isCorruptOrMissingStoreError(err)) throw err;
     return;
   }
   if (maxEpisodes === null) {
     // Episodes emptied out (e.g. prune-all): a non-empty FTS index would
-    // serve ghost MATCH hits, so rebuild it back to empty exactly once.
+    // serve ghost MATCH hits, so rebuild it back to empty exactly once. An
+    // unreadable shadow beside an empty store is rebuilt here too, so the
+    // no-rows fast path never leaves a corrupt shadow behind.
     try {
       const indexed = (db.prepare("SELECT COUNT(*) AS n FROM episodes_fts_docsize").get() as { n: number }).n;
       if (indexed > 0) {
         db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
       }
-    } catch {
-      // Shadow table unreadable here; the unreadable path below rebuilds.
+    } catch (err) {
+      if (!isCorruptOrMissingStoreError(err)) throw err;
+      try {
+        db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
+      } catch (rebuildErr) {
+        // A transient rebuild failure over a correctly diagnosed corrupt
+        // probe must rethrow as transient, not steer toward destructive
+        // mirror restore over a healthy store.
+        if (!isCorruptOrMissingStoreError(rebuildErr)) throw rebuildErr;
+        throw new Error(
+          "FTS index rebuild failed; run `obagents memory rebuild-db` to restore from the episodes.jsonl mirror",
+          { cause: rebuildErr },
+        );
+      }
     }
     return;
   }
@@ -327,13 +429,17 @@ function backfillFtsFromContent(db: DatabaseType): void {
   let unreadable = false;
   try {
     maxIndexed = (db.prepare("SELECT MAX(id) AS m FROM episodes_fts_docsize").get() as { m: number | null }).m;
-  } catch {
+  } catch (err) {
+    // A missing or corrupted shadow triggers a rebuild from the content
+    // table; a transient probe failure rethrows without rebuilding.
+    if (!isCorruptOrMissingStoreError(err)) throw err;
     unreadable = true;
   }
   if (unreadable || maxIndexed !== maxEpisodes) {
     try {
       db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild')");
     } catch (err) {
+      if (!isCorruptOrMissingStoreError(err)) throw err;
       throw new Error(
         "FTS index rebuild failed; run `obagents memory rebuild-db` to restore from the episodes.jsonl mirror",
         { cause: err },

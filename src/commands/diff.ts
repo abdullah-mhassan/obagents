@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { diffProject, fixDrift } from "../linker/diff.js";
+import { resolveCanonicalProjectDir } from "../vault/project.js";
 import { logger } from "../utils/logger.js";
 import { runCommand, fail } from "./runner.js";
 
@@ -31,9 +32,19 @@ export function createDiffCommand(): Command {
             // repair command.
             if (options.fix) {
               const { repairLinkGraph } = await import("../vault/doctor.js");
-              await repairLinkGraph({ projectDir: options.project });
-              const retry = await diffProject(options.project);
+              // Repair and retry on the canonical Project identity: a
+              // subdirectory, relative, or symlinked spelling must converge
+              // on the ancestor root instead of seeding a duplicate scope.
+              const canonical = resolveCanonicalProjectDir(options.project ?? projectDir);
+              await repairLinkGraph({ projectDir: canonical });
+              const retry = await diffProject(canonical);
               if (retry.targets.length === 0) {
+                if (retry.rosterAgents.length === 0) {
+                  // Repair correctly pruned the Roster to empty: a clean
+                  // no-links state, not drift.
+                  logger.info(`No linked OB Agents targets found in ${retry.projectDir}.`);
+                  return;
+                }
                 logger.error(
                   `Project in ${retry.projectDir} still claims linked agents (${retry.rosterAgents.join(", ")}) ` +
                     `but no linked targets could be inspected after "obagents doctor --fix".`,
@@ -84,7 +95,7 @@ export function createDiffCommand(): Command {
         }
 
         if (options.fix) {
-          const { fixed } = await fixDrift(options.project);
+          const { fixed } = await fixDrift(resolveCanonicalProjectDir(options.project ?? projectDir));
           for (const key of fixed) {
             logger.success(`Re-linked ${key} back in sync.`);
           }

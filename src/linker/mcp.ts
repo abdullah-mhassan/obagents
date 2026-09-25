@@ -40,11 +40,21 @@ export function parseJsonc(raw: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-/** Shell metacharacters that must never ride into a persisted MCP `command`. */
-const UNSAFE_COMMAND_CHARS = /[;&|$`\n!{}()<>*?~#\\]/;
+/**
+ * Shell metacharacters that must never ride into a persisted MCP `command`.
+ * Path-aware: platform path characters — separators (`/`, `\`), drive
+ * colons, dots, dashes, spaces, and parenthesized install roots like
+ * `C:\Program Files (x86)\` — are accepted. Command substitution and
+ * chaining (`$`, backtick), statement separators (`;`, `&`, `|`), redirects
+ * (`<`, `>`), expansions (`*`, `?`, `~`, `!`, `#`, `{`, `}`), and control
+ * characters are refused. Persisted commands are spawned directly by MCP
+ * clients (no shell), so a bare path is always sufficient.
+ */
+// eslint-disable-next-line no-control-regex -- NUL refusal is intentional: persisted commands must never contain it.
+const UNSAFE_COMMAND_CHARS = /[;&|$`\n\r!{}<>*?~#\u0000]/;
 
-function assertSafeBinaryCommand(cmd: string, source: string): void {
-  if (cmd.length === 0 || UNSAFE_COMMAND_CHARS.test(cmd)) {
+export function assertSafeMcpCommand(cmd: string, source: string): void {
+  if (cmd.trim().length === 0 || UNSAFE_COMMAND_CHARS.test(cmd)) {
     throw new Error(
       `Refusing to use ${source} as the MCP server command: it contains shell metacharacters or is empty (got "${cmd}").`,
     );
@@ -54,7 +64,7 @@ function assertSafeBinaryCommand(cmd: string, source: string): void {
 export function resolveBinaryCommand(): string {
   if (process.env.OBAGENTS_BIN) {
     const cmd = process.env.OBAGENTS_BIN;
-    assertSafeBinaryCommand(cmd, "OBAGENTS_BIN");
+    assertSafeMcpCommand(cmd, "OBAGENTS_BIN");
     return cmd;
   }
   const arg1 = process.argv[1];
@@ -69,9 +79,11 @@ export function resolveBinaryCommand(): string {
       arg1.endsWith("ob.cmd") ||
       arg1.endsWith("obagents.cmd");
     if (isOwnBinary) {
+      assertSafeMcpCommand(arg1, "process binary path");
       return arg1;
     }
     if (!arg1.endsWith(".js") && !arg1.endsWith(".ts") && !arg1.includes("vitest")) {
+      assertSafeMcpCommand(arg1, "process binary path");
       return arg1;
     }
   }
@@ -233,6 +245,11 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
   // linking project B never overwrites project A's routing.
   const serverName = nameOverride || (projectDir ? getProjectMcpServerName(projectDir) : "obagents");
   const serverCommand = command || resolveBinaryCommand();
+  // Every persisted command passes the one path-aware safety predicate,
+  // whatever its source: the environment override and the process-path
+  // fallback arrive via resolveBinaryCommand, and an explicit caller-supplied
+  // override is validated here before it can reach any config file.
+  assertSafeMcpCommand(serverCommand, command ? "caller-supplied MCP server command" : "resolved MCP server command");
   // When the caller provides explicit args, leave them untouched. Only when args
   // falls back to the default (not provided) and a projectDir is known do we pin
   // the MCP gateway to that project via --project, so it isn't resolved from the

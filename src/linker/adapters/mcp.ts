@@ -62,11 +62,50 @@ export interface McpConfigAdapter {
   ): { status: "in-sync" | "drifted" | "missing"; diff?: string };
 }
 
+/**
+ * Guard the object-container inject seam: a defined-but-unexpected server
+ * container (array, string, number where `<name> -> entry` was expected)
+ * fails loudly instead of being coerced into an unrecognized numeric-key
+ * shape that would bypass the preservation guard. Absent containers still
+ * start empty (the fresh-file path).
+ */
+function ensureObjectContainer(config: Record<string, any>, key: string): Record<string, any> {
+  const container = config[key];
+  if (container === undefined || container === null) {
+    config[key] = {};
+    return config[key];
+  }
+  if (typeof container !== "object" || Array.isArray(container)) {
+    throw new Error(
+      `Refusing to inject MCP server into "${key}": unexpected container shape; preserving user content.`,
+    );
+  }
+  return container;
+}
+
+/**
+ * Guard the array-container inject seam: a defined-but-non-array server
+ * container fails loudly instead of being silently dropped and replaced.
+ */
+function ensureArrayContainer(config: Record<string, any>): any[] {
+  const container = config.mcpServers;
+  if (container === undefined || container === null) {
+    config.mcpServers = [];
+    return config.mcpServers;
+  }
+  if (!Array.isArray(container)) {
+    throw new Error(
+      `Refusing to inject MCP server into "mcpServers": expected an array; preserving user content.`,
+    );
+  }
+  return container;
+}
+
 export const mcpServersAdapter: McpConfigAdapter = {
   inject(config, serverName, command, args) {
-    config.mcpServers = config.mcpServers || {};
-    cleanObjectStaleAndLegacyKeys(config.mcpServers);
-    config.mcpServers[serverName] = { command, args };
+    const container = ensureObjectContainer(config, "mcpServers");
+    cleanObjectStaleAndLegacyKeys(container);
+    container[serverName] = { command, args };
     return config;
   },
   retract(config, serverName) {
@@ -94,9 +133,9 @@ export const mcpServersAdapter: McpConfigAdapter = {
 
 export const serversAdapter: McpConfigAdapter = {
   inject(config, serverName, command, args) {
-    config.servers = config.servers || {};
-    cleanObjectStaleAndLegacyKeys(config.servers);
-    config.servers[serverName] = {
+    const container = ensureObjectContainer(config, "servers");
+    cleanObjectStaleAndLegacyKeys(container);
+    container[serverName] = {
       type: "stdio",
       command,
       args,
@@ -134,9 +173,9 @@ export const serversAdapter: McpConfigAdapter = {
 
 export const opencodeAdapter: McpConfigAdapter = {
   inject(config, serverName, command, args) {
-    config.mcp = config.mcp || {};
-    cleanObjectStaleAndLegacyKeys(config.mcp);
-    config.mcp[serverName] = {
+    const container = ensureObjectContainer(config, "mcp");
+    cleanObjectStaleAndLegacyKeys(container);
+    container[serverName] = {
       type: "local",
       command: [command, ...args],
       cwd: ".",
@@ -180,9 +219,9 @@ export const opencodeAdapter: McpConfigAdapter = {
  */
 export const commandcodeAdapter: McpConfigAdapter = {
   inject(config, serverName, command, args) {
-    config.mcpServers = config.mcpServers || {};
-    cleanObjectStaleAndLegacyKeys(config.mcpServers);
-    config.mcpServers[serverName] = {
+    const container = ensureObjectContainer(config, "mcpServers");
+    cleanObjectStaleAndLegacyKeys(container);
+    container[serverName] = {
       transport: "stdio",
       command,
       args,
@@ -220,7 +259,7 @@ export const commandcodeAdapter: McpConfigAdapter = {
 
 export const arrayAdapter: McpConfigAdapter = {
   inject(config, serverName, command, args) {
-    const list = Array.isArray(config.mcpServers) ? config.mcpServers : [];
+    const list = ensureArrayContainer(config);
     config.mcpServers = filterArrayStaleAndLegacyItems(list);
     const existingIndex = config.mcpServers.findIndex((s: any) => s?.name === serverName);
     const newServer = {

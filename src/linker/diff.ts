@@ -72,15 +72,25 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
         ? join(dir, descriptor.relativePath)
         : join(dir, key);
 
-    // 1. Check the target's own artifact (markdown block, or adapter-level check for custom mappers)
-    const artifactResult = await targetAdapterEngine.diffTarget(
-      activeAgent,
-      dir,
-      key,
-      rosterContext,
-    );
-    let artifactStatus: DriftStatus = artifactResult.status;
-    let artifactDiff: string | undefined = artifactResult.diff;
+    // 1. Check the target's own artifact (markdown block, or adapter-level check for custom mappers).
+    // Guarded per Target: one failing artifact inspection reports this
+    // target as drifted instead of aborting the whole Project diff.
+    let artifactStatus: DriftStatus = "in-sync";
+    let artifactDiff: string | undefined = undefined;
+    try {
+      const artifactResult = await targetAdapterEngine.diffTarget(
+        activeAgent,
+        dir,
+        key,
+        rosterContext,
+      );
+      artifactStatus = artifactResult.status;
+      artifactDiff = artifactResult.diff;
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      artifactStatus = "drifted";
+      artifactDiff = `Artifact inspection failed for ${mapperName} (${key}): ${errMsg}`;
+    }
 
     // 2. Check MCP server registration if target uses MCP
     let mcpStatus: DriftStatus = "in-sync";
@@ -96,54 +106,52 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
         mcpStatus = "missing";
         mcpDiff = `MCP server "${expectedMcp.name}" configuration file missing at ${configPath}`;
       } else {
-        let raw: string;
+        let raw: string | null = null;
         try {
           raw = await fs.readFile(configPath, "utf8");
         } catch (err: unknown) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          targets.push({
-            key,
-            name: mapperName,
-            filePath,
-            status: "drifted",
-            diff: `MCP configuration file at ${configPath} is unreadable: ${errMsg}`,
-          });
-          continue;
+          mcpStatus = "drifted";
+          mcpDiff = `MCP configuration file at ${configPath} is unreadable: ${errMsg}`;
         }
-        let parsedConfig: Record<string, unknown>;
-        try {
-          parsedConfig = parseJsonc(raw);
-        } catch (err: unknown) {
-          // One corrupt config must not abort the whole project diff: report
-          // this target as drifted with the parse error attached.
-          const errMsg = err instanceof Error ? err.message : String(err);
-          targets.push({
-            key,
-            name: mapperName,
-            filePath,
-            status: "drifted",
-            diff: `MCP configuration file at ${configPath} failed to parse: ${errMsg}`,
-          });
-          continue;
+        if (raw !== null) {
+          let parsedConfig: Record<string, unknown> | null = null;
+          try {
+            parsedConfig = parseJsonc(raw);
+          } catch (err: unknown) {
+            // One corrupt config attaches to the MCP side and falls through
+            // to the shared combine step below: the artifact side is still
+            // reported, and the remaining Targets are still inspected.
+            const errMsg = err instanceof Error ? err.message : String(err);
+            mcpStatus = "drifted";
+            mcpDiff = `MCP configuration file at ${configPath} failed to parse: ${errMsg}`;
+          }
+          if (parsedConfig !== null) {
+            const checkResult = checkMcpRegistration(
+              parsedConfig,
+              descriptor.mcp.format,
+              expectedMcp.name!,
+              expectedMcp.command,
+              expectedMcp.args,
+            );
+            mcpStatus = checkResult.status;
+            if (checkResult.diff) {
+              mcpDiff = checkResult.diff;
+            }
+          }
         }
-
-        const checkResult = checkMcpRegistration(
-          parsedConfig,
-          descriptor.mcp.format,
-          expectedMcp.name!,
-          expectedMcp.command,
-          expectedMcp.args,
-        );
+      }
+    } else if (adapter?.checkDrift && !(descriptor && "custom" in descriptor && descriptor.custom)) {
+      try {
+        const checkResult = await adapter.checkDrift(dir, activeAgent);
         mcpStatus = checkResult.status;
         if (checkResult.diff) {
           mcpDiff = checkResult.diff;
         }
-      }
-    } else if (adapter?.checkDrift && !(descriptor && "custom" in descriptor && descriptor.custom)) {
-      const checkResult = await adapter.checkDrift(dir, activeAgent);
-      mcpStatus = checkResult.status;
-      if (checkResult.diff) {
-        mcpDiff = checkResult.diff;
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        mcpStatus = "drifted";
+        mcpDiff = `Drift check failed for ${mapperName} (${key}): ${errMsg}`;
       }
     }
 
