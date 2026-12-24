@@ -34,7 +34,13 @@ if (envVault) {
 // Only a vault path this run created (the default temp dir) is removed
 // afterwards; a caller-supplied OBAGENTS_VAULT_DIR is left alone.
 const ownsVault = !envVault;
-const vaultRoot = envVault ? canonicalizePath(envVault) : join(tmpdir(), `smoke-vault-${Date.now()}`);
+let vaultRoot;
+try {
+  vaultRoot = envVault ? canonicalizePath(envVault) : join(tmpdir(), `smoke-vault-${Date.now()}`);
+} catch (err) {
+  console.error(`smoke: refusing to use Vault ${envVault} (cannot be inspected: ${err?.message ?? err}). Point OBAGENTS_VAULT_DIR at an empty or throwaway directory.`);
+  process.exit(1);
+}
 const stamp = `smoke-${Date.now()}`;
 const rawTemplateDir = join(tmpdir(), `smoke-template-${stamp}`);
 const rawProjectDir = join(tmpdir(), `smoke-project-${stamp}`);
@@ -51,7 +57,13 @@ let projectDir = rawProjectDir;
 // foreign delete. Canonicalized with the runtime helper (macOS /var ->
 // /private/var aliases) so the prefix check cannot mismatch the realpath'd
 // fixture dirs and leak them.
-const tmpRoot = canonicalizePath(tmpdir()) + sep;
+let tmpRoot;
+try {
+  tmpRoot = canonicalizePath(tmpdir()) + sep;
+} catch (err) {
+  console.error(`smoke: cannot resolve temp dir ${tmpdir()}: ${err?.message ?? err}`);
+  process.exit(1);
+}
 function safeRm(dir) {
   if (!dir) return;
   let resolved;

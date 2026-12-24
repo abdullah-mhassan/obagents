@@ -144,7 +144,11 @@ function parseLinkIntent(path: string, parsed: unknown): LinkIntent {
     (record.options === undefined ||
       (typeof record.options === "object" &&
         record.options !== null &&
-        !Array.isArray(record.options)));
+        !Array.isArray(record.options) &&
+        ((record.options as Record<string, unknown>).guardRoster === undefined ||
+          (typeof (record.options as Record<string, unknown>).guardRoster === "object" &&
+            (record.options as Record<string, unknown>).guardRoster !== null &&
+            !Array.isArray((record.options as Record<string, unknown>).guardRoster)))));
   if (!valid) {
     throw new CorruptStoreError("link intent journal", path);
   }

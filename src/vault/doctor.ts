@@ -580,7 +580,14 @@ export async function repairLinkGraphLocked(
   // The intent always outranks the union rule below: without it, an
   // interrupted unlink (metadata already dropped, project still listing)
   // would be "repaired" by resurrecting the removed edge.
-  const intent = await readLinkIntent();
+  let intent = await readLinkIntent();
+  if (intent && (!intent.projectDir || intent.projectDir.trim() === "")) {
+    fixed.push(
+      `Interrupted ${intent.action} of "${intent.agentName}" has an empty projectDir; manual triage required.`,
+    );
+    await clearLinkIntent();
+    intent = null;
+  }
   if (intent) {
     // Live path re-resolves inside the lock; replay must converge on the
     // same canonical identity or roster reads and edge keys diverge.
@@ -594,7 +601,7 @@ export async function repairLinkGraphLocked(
       // consent the partial edge is removed (pre-operation state), never
       // rolled forward.
       const guard = intent.options?.guardRoster;
-      if (guard != null && typeof guard === "object") {
+      if (guard !== null && guard !== undefined && typeof guard === "object") {
         let currentRoster: string[] | null = null;
         try {
           currentRoster = (await projectVault.getProjectConfig(canonicalDir)).linkedAgents;
@@ -602,12 +609,14 @@ export async function repairLinkGraphLocked(
           if (!(err instanceof CorruptStoreError)) throw err;
           // Unknown roster: fail closed, never treat as empty. Keep the
           // evidence for manual triage instead of rolling forward blind.
+          // Skip only this intent replay; fall through to edge convergence
+          // and Registry recomputation for the remaining projects.
           fixed.push(
             `Interrupted link of "${intent.agentName}" in ${intent.projectDir} left pending: ` +
               `Project Config unreadable, roster unknown; manual triage required.`,
           );
-          return { fixed, before, after: await checkLinkGraph(options) };
         }
+        if (currentRoster !== null) {
         // Judge the pre-operation roster, not the partially written one:
         // the crashed operation may already have listed the agent. Consent
         // is required when OTHER agents were already present, unless this
@@ -647,6 +656,7 @@ export async function repairLinkGraphLocked(
             `Completed the interrupted ${intent.action} of "${intent.agentName}" in ${intent.projectDir}.`,
           );
         }
+        } // currentRoster === null: replay skipped, journal kept; convergence below still runs.
       } else if (!agentAlive(intent.agentName)) {
         await ensureEdgeRemoved(
           intent.agentName,
@@ -668,9 +678,12 @@ export async function repairLinkGraphLocked(
         );
       }
     } else {
+      // Unlink replay uses the same canonical identity as link replay:
+      // roster reads and edge keys must converge even if the project root
+      // appeared/moved between intent write and replay.
       await ensureEdgeRemoved(
         intent.agentName,
-        intent.projectDir,
+        canonicalDir,
         intent.targets,
         fixed,
         intent.options ?? {},
@@ -721,7 +734,9 @@ export async function repairLinkGraphLocked(
             // remainder (unknown/invalid) never promotes.
             let activeAgent = current.activeAgent;
             if (current.activeAgent === agent) {
-              promoted = remaining.find((a) => isAgentKnown(snapshot, a));
+              // Refresh against the pruned remainder: the just-dropped name
+              // still counts as known in the stale pre-repair snapshot.
+              promoted = remaining.find((a) => isAgentKnown(snapshot, a) && a !== agent);
               activeAgent = promoted;
             }
             return { ...current, linkedAgents: remaining, activeAgent };

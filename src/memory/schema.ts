@@ -109,6 +109,11 @@ export function isCorruptOrMissingStoreError(err: unknown): boolean {
   if (typeof code === "string") {
     if (code === "SQLITE_NOTADB" || code.startsWith("SQLITE_CORRUPT")) return true;
     if (code === "SQLITE_ERROR" && /no such (table|index)/i.test(message)) return true;
+    // Malformed-image shapes can surface under a generic SQLITE_ERROR code
+    // through wrappers: check the message before the SQLITE_ early-return,
+    // or a corrupt image would be misclassified transient (rethrow).
+    if (/database disk image is malformed/i.test(message)) return true;
+    if (/file is not a database/i.test(message)) return true;
     if (code.startsWith("SQLITE_")) return false;
     // Fall through to message patterns for non-SQLite wrapper codes.
   }
@@ -307,10 +312,27 @@ function ensureAdditiveColumns(db: DatabaseType): void {
       try {
         db.exec(ddl);
       } catch (err) {
-        // Benign concurrent-open race: both pass the cols check, loser hits
-        // duplicate-column. Anything else is real and rethrows.
+        // Benign concurrent-open races: both pass the cols check, loser hits
+        // duplicate-column; a DDL-lock loser (SQLITE_BUSY/LOCKED despite
+        // busy_timeout) converges when the winner already added the column.
+        // Anything else is real and rethrows.
         const msg = err instanceof Error ? err.message : String(err);
-        if (!/duplicate column name/i.test(msg)) throw err;
+        if (/duplicate column name/i.test(msg)) {
+          cols.add(name);
+          return;
+        }
+        const code = (err as { code?: unknown } | null | undefined)?.code;
+        if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || /database is locked/i.test(msg)) {
+          try {
+            if (columnNames(db).has(name)) {
+              cols.add(name);
+              return;
+            }
+          } catch {
+            // Re-probe hit the same lock: fall through and rethrow below.
+          }
+        }
+        throw err;
       }
       cols.add(name);
     }

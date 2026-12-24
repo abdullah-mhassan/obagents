@@ -100,9 +100,11 @@ function parseAgentMeta(name: string, parsed: Record<string, unknown>): AgentMet
 
 export async function getAgentMeta(name: string): Promise<AgentMeta | null> {
   // An invalid or poisoned name owns no readable metadata: report it as
-  // missing (null) so listing, doctor, and sync skip it instead of aborting
-  // on the storage guard. Write paths (`updateAgentMeta`,
+  // missing (null) so bulk scans (listing, doctor, sync) skip it instead of
+  // aborting on the storage guard. Write paths (`updateAgentMeta`,
   // `initializeAgentMeta`) still reach `getAgentDir` and throw loudly.
+  // Keep skip semantics only for bulk scans; direct callers should call
+  // validateAgentName first.
   if (!isSafeAgentName(name)) {
     return null;
   }

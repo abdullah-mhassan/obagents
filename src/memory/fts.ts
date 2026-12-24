@@ -148,7 +148,14 @@ export function findMemoryEpisodeByContent(
   scope: MemoryScope = {},
   type?: string,
 ): Episode | undefined {
-  const strictScope = scope.project ? scopedStrictClause(db, toScope(scope.project), "e") : { clause: "", params: [] as string[] };
+  // Scope Containment: only undefined/null means "no scope filter"
+  // (wildcard for the dedup probe). Blank "" coerces via toScope to the
+  // Global Scope sentinel, matching the decay/tree/search paths — never a
+  // wildcard over all projects.
+  const strictScope =
+    scope.project !== undefined && scope.project !== null
+      ? scopedStrictClause(db, toScope(scope.project), "e")
+      : { clause: "", params: [] as string[] };
   const projectClause = strictScope.clause;
   const projectParams = strictScope.params;
   const { clause: scopeClause, params: scopeParams } = scopeMatchClauses(scope, "e");

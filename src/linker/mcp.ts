@@ -54,7 +54,7 @@ export function parseJsonc(raw: string): Record<string, unknown> {
 const UNSAFE_COMMAND_CHARS = /[;&|$`\n\r!{}<>*?~#\u0000]/;
 
 export function assertSafeMcpCommand(cmd: string, source: string): void {
-  if (cmd.trim().length === 0 || UNSAFE_COMMAND_CHARS.test(cmd)) {
+  if (typeof cmd !== "string" || cmd.trim().length === 0 || UNSAFE_COMMAND_CHARS.test(cmd)) {
     throw new Error(
       `Refusing to use ${source} as the MCP server command: it contains shell metacharacters or is empty (got "${cmd}").`,
     );
@@ -274,6 +274,12 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
   // validation read above stays lock-free so corrupt files fail fast without
   // contending with real writers.
   let updatedConfig: Record<string, unknown> = {};
+  if (dryRun && action === "link") {
+    // Validate container shape on a clone (no write/lock) so `link --dry-run`
+    // agrees with a real link instead of passing corrupt shapes it would
+    // later refuse.
+    adapter.inject(structuredClone(config), serverName, serverCommand, serverArgs);
+  }
 
   if (!dryRun) {
     // Serialize global-config writers on the config path itself: concurrent
@@ -311,9 +317,10 @@ export async function manageMcpConfig(options: McpInjectionOptions): Promise<voi
 
       if (action === "link") {
         const root = parseTree(currentContent, undefined, { allowTrailingComma: true });
-        if (!root) {
+        if (!root || root.type !== "object") {
           throw new Error(`Failed to parse MCP configuration file at ${configPath}: content is not valid JSONC`);
         }
+        // Note: unreachable when parseJsonc above succeeded; kept as fail-closed invariant.
         {
           const containerNode = root.children?.find((n) => n.type === "property" && n.children?.[0]?.value === containerKey);
           const objNode = containerNode?.children?.[1];

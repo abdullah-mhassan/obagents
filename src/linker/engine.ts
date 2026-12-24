@@ -77,14 +77,37 @@ export function getAgentMcpConfig(_agentName?: string, projectDir?: string): Mcp
   if (!projectDir) {
     return { name: "obagents", command, args: ["serve"] };
   }
-  // Canonicalize exactly like link/diff (ancestor root), so every surface
-  // derives the same per-project key and pin instead of ping-ponging.
-  const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
+  // Canonicalize like link/diff (ancestor root), so every surface derives
+  // the same per-project key and pin instead of ping-ponging. Note: projects
+  // linked before ancestor-root canonicalization own a different hash —
+  // consider retiring that orphan key on link (manual cleanup until migrated).
+  const input = projectDir.trim() !== "" ? projectDir : process.cwd();
+  let resolvedDir: string;
+  try {
+    resolvedDir = projectVault.resolveCanonicalProjectDir(input);
+  } catch (err) {
+    throw new Error(`Invalid project directory "${input}": ${err instanceof Error ? err.message : String(err)}`);
+  }
   return {
     name: getProjectMcpServerName(resolvedDir),
     command,
     args: getProjectMcpServerArgs(resolvedDir),
   };
+}
+
+/**
+ * Normalize empty/whitespace-only input to CWD and wrap FS canonicalization
+ * failures with a user-friendly message. `canonicalizePath('')` rejects
+ * empty input and non-ENOENT failures (ELOOP/ENOTDIR/EACCES) propagate, so
+ * callers must not pass raw input straight through.
+ */
+function resolveEngineProjectDir(projectDir: string): string {
+  const input = projectDir && projectDir.trim() !== "" ? projectDir : process.cwd();
+  try {
+    return projectVault.resolveCanonicalProjectDir(input);
+  } catch (err) {
+    throw new Error(`Invalid project directory "${input}": ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 export interface TargetApplyOptions {
@@ -184,7 +207,7 @@ export class TargetAdapterEngine {
     targets: string[],
     options?: TargetApplyOptions,
   ): Promise<TargetApplyResult[]> {
-    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
+    const resolvedDir = resolveEngineProjectDir(projectDir);
     const context = this.createContext(
       agentName,
       resolvedDir,
@@ -229,7 +252,7 @@ export class TargetAdapterEngine {
     targets: string[],
     options?: TargetRemoveOptions,
   ): Promise<TargetRemoveResult[]> {
-    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
+    const resolvedDir = resolveEngineProjectDir(projectDir);
     const context = this.createContext(agentName, resolvedDir, targets);
     const results: TargetRemoveResult[] = [];
 
@@ -258,7 +281,7 @@ export class TargetAdapterEngine {
     targetKey: string,
     rosterContext?: { rosterAgents?: string[]; activeAgent?: string },
   ): Promise<{ content: string; mcpConfig?: McpServerConfig }> {
-    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
+    const resolvedDir = resolveEngineProjectDir(projectDir);
     const context = this.createContext(
       agentName,
       resolvedDir,
@@ -288,7 +311,7 @@ export class TargetAdapterEngine {
     targetKey: string,
     rosterContext?: { rosterAgents?: string[]; activeAgent?: string },
   ): Promise<{ status: DriftStatus; diff?: string }> {
-    const resolvedDir = projectVault.resolveCanonicalProjectDir(projectDir);
+    const resolvedDir = resolveEngineProjectDir(projectDir);
     const adapter = this.registry.get(targetKey as SupportedTarget);
     const descriptor = DESCRIPTORS.find((d) => d.key === targetKey);
 

@@ -5,6 +5,7 @@ import { type SupportedTarget } from "../utils/constants.js";
 import { clearLinkIntent, isLinkGraphLockHeld, withLinkGraphLock, writeLinkIntent } from "./link-journal.js";
 import { repairLinkGraphLocked } from "./doctor.js";
 import { getAgentMetaPath, isSafeAgentName } from "../utils/paths.js";
+import { CorruptStoreError } from "../utils/errors.js";
 import { fs } from "../utils/fs.js";
 
 export type LinkStateAction = "link" | "unlink";
@@ -132,6 +133,8 @@ export class LinkGraph {
     // spelling converges on the ancestor root, so pre-check messaging,
     // enforcement, and every store agree even if the project root appeared
     // between the pre-check and lock acquisition.
+    // Keep reads symmetric: getTargetsForAgent/getAgentsForProject must also
+    // use resolveCanonicalProjectDir, otherwise subdir spellings miss root edges.
     const normProject = projectVault.resolveCanonicalProjectDir(projectDir);
     const validTargets = targets as SupportedTarget[];
 
@@ -158,7 +161,8 @@ export class LinkGraph {
       let wasMember = false;
       try {
         wasMember = (await projectVault.getProjectConfig(normProject)).linkedAgents.includes(agentName);
-      } catch {
+      } catch (err) {
+        if (!(err instanceof CorruptStoreError)) throw err;
         wasMember = false;
       }
 
@@ -482,9 +486,11 @@ export class LinkGraph {
     projectDir: string,
     agent: string | undefined,
   ): Promise<void> {
-    const normProject = normalizeProjectPath(projectDir);
+    // Pass through: setActiveAgentLocked re-resolves via
+    // resolveCanonicalProjectDir (ancestor-root lookup), so an outer
+    // normalize here would be redundant double canonicalization.
     await withLinkGraphLock(async () => {
-      await this.setActiveAgentLocked(normProject, agent);
+      await this.setActiveAgentLocked(projectDir, agent);
     });
   }
 

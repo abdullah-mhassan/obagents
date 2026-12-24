@@ -23,6 +23,10 @@ export class ProjectVault {
     // One canonicalize-path helper for the whole Vault: realpath with a
     // nearest-existing-parent fallback, so a not-yet-created leaf or a
     // symlinked spelling converges on the same identity as the ancestor.
+    // Empty input never falls back to cwd here: canonicalizePath throws on
+    // empty, while the legacy resolve('') resolved to cwd. Callers needing
+    // empty-to-default must use normalizeProjectOption/resolveHiveProjectDir.
+    if (!projectDir || projectDir.trim() === "") throw new Error("projectDir must be a non-empty string path.");
     const resolved = canonicalizePath(projectDir).replace(/\\/g, "/");
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
   }
@@ -117,11 +121,17 @@ export class ProjectVault {
     projectDir: string,
     patch: (config: ProjectConfig) => ProjectConfig | Promise<ProjectConfig>,
   ): Promise<ProjectConfig> {
-    const path = this.getProjectConfigPath(projectDir);
+    // Lock key and data file must agree: both derive from the same canonical
+    // snapshot so a stale spelling cannot fork the lock from the write.
+    // TODO: re-resolve inside the lock and reacquire if the ancestor root
+    // appeared in between (two writers could otherwise lock different .lock
+    // files for the same file). Full fix needs lock-key re-resolution.
+    const canonical = this.resolveCanonicalProjectDir(projectDir);
+    const path = this.getProjectConfigPath(canonical);
     return withFileLock(path, async () => {
-      const current = await this.getProjectConfig(projectDir);
+      const current = await this.getProjectConfig(canonical);
       const next = await patch(current);
-      await this.writeProjectConfig(projectDir, next);
+      await this.writeProjectConfig(canonical, next);
       return next;
     });
   }
@@ -201,10 +211,10 @@ export function normalizeProjectOption(
   serverDefault?: string,
 ): string | undefined {
   if (explicit !== undefined && explicit.trim() !== "") {
-    return projectVault.normalizeProjectPath(explicit);
+    return projectVault.normalizeProjectPath(explicit.trim());
   }
   if (serverDefault !== undefined && serverDefault.trim() !== "") {
-    return projectVault.normalizeProjectPath(serverDefault);
+    return projectVault.normalizeProjectPath(serverDefault.trim());
   }
   return undefined;
 }

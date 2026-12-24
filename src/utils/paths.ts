@@ -178,7 +178,11 @@ export function getAgentsDir(): string {
   return join(getVaultRoot(), AGENTS_DIR_NAME);
 }
 
-const AGENT_DIR_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+export const AGENT_DIR_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+// NOTE: single source of truth for the strict storage pattern. The looser
+// NAME_PATTERN in src/utils/constants.ts (`^[a-z0-9-_]+$`) is a CLI-help
+// pattern; every storage/validation decision must go through
+// isSafeAgentName below, not a second regex.
 
 const RESERVED_AGENT_NAMES = new Set([
   "__proto__",
@@ -188,6 +192,8 @@ const RESERVED_AGENT_NAMES = new Set([
   "toString",
   "valueOf",
 ]);
+
+export const MAX_AGENT_NAME_LENGTH = 64;
 
 /**
  * The one Agent-name predicate for the whole Vault: creation validation
@@ -202,6 +208,7 @@ const RESERVED_AGENT_NAMES = new Set([
 export function isSafeAgentName(name: unknown): name is string {
   return (
     typeof name === "string" &&
+    name.length <= MAX_AGENT_NAME_LENGTH &&
     AGENT_DIR_NAME_PATTERN.test(name) &&
     !RESERVED_AGENT_NAMES.has(name)
   );
@@ -214,8 +221,10 @@ export function isSafeAgentName(name: unknown): name is string {
  */
 export function assertSafeAgentName(name: unknown): asserts name is string {
   if (!isSafeAgentName(name)) {
+    const shown =
+      typeof name === "string" && name.length > 100 ? `${name.slice(0, 100)}…(truncated ${name.length} chars)` : String(name);
     throw new Error(
-      `Invalid agent name "${name}": must start with a lowercase letter or digit, followed by [a-z0-9_-] (no path separators, no reserved names).`,
+      `Invalid agent name "${shown}": must start with a lowercase letter or digit, followed by [a-z0-9_-] (max ${MAX_AGENT_NAME_LENGTH} chars; no path separators, no reserved names).`,
     );
   }
 }

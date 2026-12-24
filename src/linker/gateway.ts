@@ -30,7 +30,13 @@ export async function installGateway(options?: GatewayInstallOptions): Promise<{
   const installed: string[] = [];
   const errors: string[] = [];
   const bin = resolveBinaryCommand();
-  const dir = projectVault.resolveCanonicalProjectDir(options?.projectDir ?? process.cwd());
+  let dir: string;
+  try {
+    dir = projectVault.resolveCanonicalProjectDir(options?.projectDir ?? process.cwd());
+  } catch (err) {
+    const msg = `Invalid project directory: ${err instanceof Error ? err.message : String(err)}`;
+    return { installed: [], errors: [msg] };
+  }
   // The same shared definition link and diff use: this project's per-project
   // entry, pinned to its directory. Gateway install and diff --fix therefore
   // converge instead of ping-ponging the pin.
@@ -105,7 +111,13 @@ export async function installGateway(options?: GatewayInstallOptions): Promise<{
 export async function uninstallGateway(options?: GatewayInstallOptions): Promise<{ uninstalled: string[]; errors: string[] }> {
   const uninstalled: string[] = [];
   const errors: string[] = [];
-  const dir = projectVault.resolveCanonicalProjectDir(options?.projectDir ?? process.cwd());
+  let dir: string;
+  try {
+    dir = projectVault.resolveCanonicalProjectDir(options?.projectDir ?? process.cwd());
+  } catch (err) {
+    const msg = `Invalid project directory: ${err instanceof Error ? err.message : String(err)}`;
+    return { uninstalled: [], errors: [msg] };
+  }
   const expected = getAgentMcpConfig("gateway", dir);
 
   for (const descriptor of DESCRIPTORS) {
@@ -173,7 +185,12 @@ export async function uninstallGateway(options?: GatewayInstallOptions): Promise
 }
 
 export async function getGatewayStatus(projectDir?: string): Promise<GatewayStatusItem[]> {
-  const dir = projectVault.resolveCanonicalProjectDir(projectDir ?? process.cwd());
+  let dir: string;
+  try {
+    dir = projectVault.resolveCanonicalProjectDir(projectDir ?? process.cwd());
+  } catch (err) {
+    throw new Error(`Invalid project directory: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // One shared definition with link and diff: gateway status checks this
   // project's per-project entry, so the two commands always agree.
   const expected = getAgentMcpConfig("gateway", dir);

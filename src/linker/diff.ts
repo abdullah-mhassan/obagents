@@ -88,8 +88,11 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
       artifactDiff = artifactResult.diff;
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
+      // TODO: surface infrastructure errors with a distinct error status
+      // instead of drifted; until then keep drifted but make clear --fix
+      // re-runs link and will not auto-heal a broken inspection path.
       artifactStatus = "drifted";
-      artifactDiff = `Artifact inspection failed for ${mapperName} (${key}): ${errMsg}`;
+      artifactDiff = `Artifact inspection failed for ${mapperName} (${key}): ${errMsg} (repair manually; --fix will not auto-heal inspection failures)`;
     }
 
     // 2. Check MCP server registration if target uses MCP
@@ -111,8 +114,10 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
           raw = await fs.readFile(configPath, "utf8");
         } catch (err: unknown) {
           const errMsg = err instanceof Error ? err.message : String(err);
+          // TODO: surface unreadable files with a distinct error status;
+          // until then keep drifted but note --fix will not auto-heal I/O failures.
           mcpStatus = "drifted";
-          mcpDiff = `MCP configuration file at ${configPath} is unreadable: ${errMsg}`;
+          mcpDiff = `MCP configuration file at ${configPath} is unreadable: ${errMsg} (repair file manually; --fix will not auto-heal unreadable files)`;
         }
         if (raw !== null) {
           let parsedConfig: Record<string, unknown> | null = null;
@@ -122,9 +127,11 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
             // One corrupt config attaches to the MCP side and falls through
             // to the shared combine step below: the artifact side is still
             // reported, and the remaining Targets are still inspected.
+            // TODO: surface corrupt JSONC with a distinct error status;
+            // until then keep drifted but note --fix re-reads and will not auto-heal it.
             const errMsg = err instanceof Error ? err.message : String(err);
             mcpStatus = "drifted";
-            mcpDiff = `MCP configuration file at ${configPath} failed to parse: ${errMsg}`;
+            mcpDiff = `MCP configuration file at ${configPath} failed to parse: ${errMsg} (repair file manually; --fix will not auto-heal corrupt JSONC)`;
           }
           if (parsedConfig !== null) {
             const checkResult = checkMcpRegistration(
@@ -150,8 +157,10 @@ export async function diffProject(projectDir?: string): Promise<ProjectDrift> {
         }
       } catch (err: unknown) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        // TODO: surface drift-check infrastructure errors distinctly; until
+        // then keep drifted but note --fix will not auto-heal them.
         mcpStatus = "drifted";
-        mcpDiff = `Drift check failed for ${mapperName} (${key}): ${errMsg}`;
+        mcpDiff = `Drift check failed for ${mapperName} (${key}): ${errMsg} (repair manually; --fix will not auto-heal check failures)`;
       }
     }
 

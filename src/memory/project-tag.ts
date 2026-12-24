@@ -62,7 +62,11 @@ export function normalizeScope(project: string): string {
  * projectMatchClause choke points, so this helper must not double-normalize.
  */
 export function toScope(project: string | undefined): string {
-  return project ? project : GLOBAL_PROJECT_TAG;
+  // Blank (undefined, null, empty, whitespace-only) coerces to Global Scope,
+  // never a wildcard — consistent with the user/run blank-to-default rule.
+  return project === undefined || project === null || project.trim() === ""
+    ? GLOBAL_PROJECT_TAG
+    : project;
 }
 
 export function encodeProjectTag(type: string, project: string): string {

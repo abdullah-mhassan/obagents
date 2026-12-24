@@ -71,13 +71,29 @@ export interface McpConfigAdapter {
  */
 function ensureObjectContainer(config: Record<string, any>, key: string): Record<string, any> {
   const container = config[key];
-  if (container === undefined || container === null) {
+  if (container === undefined) {
     config[key] = {};
     return config[key];
   }
-  if (typeof container !== "object" || Array.isArray(container)) {
+  if (container === null || typeof container !== "object" || Array.isArray(container)) {
     throw new Error(
       `Refusing to inject MCP server into "${key}": unexpected container shape; preserving user content.`,
+    );
+  }
+  return container;
+}
+
+/**
+ * Retract-side symmetry with `ensureObjectContainer`: absent (`undefined`)
+ * is a clean no-op, but an explicit `null` or otherwise malformed container
+ * fails loudly instead of reporting success without touching the file.
+ */
+function getObjectContainerForRetract(config: Record<string, any>, key: string): Record<string, any> | undefined {
+  const container = config[key];
+  if (container === undefined) return undefined;
+  if (container === null || typeof container !== "object" || Array.isArray(container)) {
+    throw new Error(
+      `Refusing to retract MCP server from "${key}": unexpected container shape; preserving user content.`,
     );
   }
   return container;
@@ -109,14 +125,21 @@ export const mcpServersAdapter: McpConfigAdapter = {
     return config;
   },
   retract(config, serverName) {
-    if (config.mcpServers && config.mcpServers[serverName]) {
-      delete config.mcpServers[serverName];
+    const container = getObjectContainerForRetract(config, "mcpServers");
+    if (container && container[serverName]) {
+      delete container[serverName];
     }
     return config;
   },
   checkRegistration(config: unknown, serverName: string, expectedCommand: string, expectedArgs: string[]) {
     const c = (config && typeof config === "object" ? config : {}) as Record<string, any>;
-    const entry = c.mcpServers?.[serverName];
+    const container = c.mcpServers;
+    // Keep in sync with ensureObjectContainer: malformed shapes must report
+    // drifted, not missing, so diff and link agree instead of fix-looping.
+    if (container !== undefined && (container === null || typeof container !== "object" || Array.isArray(container))) {
+      return { status: "drifted", diff: `MCP container "mcpServers" has an unexpected shape; repair file manually` };
+    }
+    const entry = (container as Record<string, any> | undefined)?.[serverName];
     if (!entry) return { status: "missing" };
     if (!(entry.command === expectedCommand && JSON.stringify(entry.args) === JSON.stringify(expectedArgs))) {
       return { status: "drifted", diff: `MCP server "${serverName}" configuration mismatch` };
@@ -143,14 +166,21 @@ export const serversAdapter: McpConfigAdapter = {
     return config;
   },
   retract(config, serverName) {
-    if (config.servers && config.servers[serverName]) {
-      delete config.servers[serverName];
+    const container = getObjectContainerForRetract(config, "servers");
+    if (container && container[serverName]) {
+      delete container[serverName];
     }
     return config;
   },
   checkRegistration(config: unknown, serverName: string, expectedCommand: string, expectedArgs: string[]) {
     const c = (config && typeof config === "object" ? config : {}) as Record<string, any>;
-    const entry = c.servers?.[serverName];
+    const container = c.servers;
+    // Keep in sync with ensureObjectContainer: malformed shapes must report
+    // drifted, not missing, so diff and link agree instead of fix-looping.
+    if (container !== undefined && (container === null || typeof container !== "object" || Array.isArray(container))) {
+      return { status: "drifted", diff: `MCP container "servers" has an unexpected shape; repair file manually` };
+    }
+    const entry = (container as Record<string, any> | undefined)?.[serverName];
     if (!entry) return { status: "missing" };
     if (
       !(
@@ -183,14 +213,21 @@ export const opencodeAdapter: McpConfigAdapter = {
     return config;
   },
   retract(config, serverName, _agentName) {
-    if (config.mcp && config.mcp[serverName]) {
-      delete config.mcp[serverName];
+    const container = getObjectContainerForRetract(config, "mcp");
+    if (container && container[serverName]) {
+      delete container[serverName];
     }
     return config;
   },
   checkRegistration(config: unknown, serverName: string, expectedCommand: string, expectedArgs: string[]) {
     const c = (config && typeof config === "object" ? config : {}) as Record<string, any>;
-    const entry = c.mcp?.[serverName];
+    const container = c.mcp;
+    // Keep in sync with ensureObjectContainer: malformed shapes must report
+    // drifted, not missing, so diff and link agree instead of fix-looping.
+    if (container !== undefined && (container === null || typeof container !== "object" || Array.isArray(container))) {
+      return { status: "drifted", diff: `MCP container "mcp" has an unexpected shape; repair file manually` };
+    }
+    const entry = (container as Record<string, any> | undefined)?.[serverName];
     if (!entry) return { status: "missing" };
     if (
       !(
@@ -229,14 +266,21 @@ export const commandcodeAdapter: McpConfigAdapter = {
     return config;
   },
   retract(config, serverName) {
-    if (config.mcpServers && config.mcpServers[serverName]) {
-      delete config.mcpServers[serverName];
+    const container = getObjectContainerForRetract(config, "mcpServers");
+    if (container && container[serverName]) {
+      delete container[serverName];
     }
     return config;
   },
   checkRegistration(config: unknown, serverName: string, expectedCommand: string, expectedArgs: string[]) {
     const c = (config && typeof config === "object" ? config : {}) as Record<string, any>;
-    const entry = c.mcpServers?.[serverName];
+    const container = c.mcpServers;
+    // Keep in sync with ensureObjectContainer: malformed shapes must report
+    // drifted, not missing, so diff and link agree instead of fix-looping.
+    if (container !== undefined && (container === null || typeof container !== "object" || Array.isArray(container))) {
+      return { status: "drifted", diff: `MCP container "mcpServers" has an unexpected shape; repair file manually` };
+    }
+    const entry = (container as Record<string, any> | undefined)?.[serverName];
     if (!entry) return { status: "missing" };
     if (
       !(
@@ -276,18 +320,26 @@ export const arrayAdapter: McpConfigAdapter = {
     return config;
   },
   retract(config, serverName) {
-    if (Array.isArray(config.mcpServers)) {
-      const index = config.mcpServers.findIndex((s: any) => s?.name === serverName);
-      if (index >= 0) {
-        config.mcpServers.splice(index, 1);
-      }
+    const container = config.mcpServers;
+    if (container === undefined || container === null) return config;
+    if (!Array.isArray(container)) {
+      throw new Error(
+        `Refusing to retract MCP server from "mcpServers": unexpected container shape; preserving user content.`,
+      );
+    }
+    const index = container.findIndex((s: any) => s?.name === serverName);
+    if (index >= 0) {
+      container.splice(index, 1);
     }
     return config;
   },
   checkRegistration(config: unknown, serverName: string, expectedCommand: string, expectedArgs: string[]) {
     const c = (config && typeof config === "object" ? config : {}) as Record<string, any>;
     const list = c.mcpServers;
-    if (!Array.isArray(list)) return { status: "missing" };
+    if (list === undefined) return { status: "missing" };
+    // Keep in sync with ensureArrayContainer: a defined-but-non-array shape
+    // must report drifted, not missing, so diff and link agree.
+    if (!Array.isArray(list)) return { status: "drifted", diff: `MCP container "mcpServers" has an unexpected shape; repair file manually` };
     const entry = list.find((s: any) => s?.name === serverName);
     if (!entry) return { status: "missing" };
     if (

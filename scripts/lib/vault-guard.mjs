@@ -15,8 +15,17 @@ export const AGENTS_DIR = "agents";
  * or unexpected shape becomes a friendly refusal, never a stack trace.
  */
 export function checkForeignVault(vaultRoot, realVaultRoot) {
-  const canonVault = canonicalizePath(vaultRoot);
-  const canonReal = canonicalizePath(realVaultRoot);
+  let canonVault;
+  let canonReal;
+  try {
+    canonVault = canonicalizePath(vaultRoot);
+    canonReal = canonicalizePath(realVaultRoot);
+  } catch (err) {
+    return {
+      allowed: false,
+      reason: `smoke: refusing to use Vault ${vaultRoot} (cannot be inspected: ${err?.message ?? err}). Point OBAGENTS_VAULT_DIR at an empty or throwaway directory.`,
+    };
+  }
   if (canonVault === canonReal || canonVault.startsWith(canonReal + sep)) {
     return {
       allowed: false,

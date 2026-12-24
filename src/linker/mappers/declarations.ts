@@ -149,7 +149,9 @@ export async function removeCodexRegistration(serverName: string, projectDir: st
   }
   const message = removeError instanceof Error ? removeError.message : String(removeError);
   if (isMissingCodexBinaryError(removeError)) {
-    logger.warning(`Codex CLI not available; skipping removal of "${serverName}".`);
+    logger.warning(
+      `Codex CLI not available; skipping removal of "${serverName}" (entry may remain — reinstall the CLI and retry unlink to verify).`,
+    );
     return;
   }
   try {
@@ -165,7 +167,9 @@ export async function removeCodexRegistration(serverName: string, projectDir: st
       return;
     }
     if (isMissingCodexBinaryError(getErr)) {
-      logger.warning(`Codex CLI not available; skipping removal of "${serverName}".`);
+      logger.warning(
+        `Codex CLI not available; skipping verification of removal of "${serverName}" (entry may remain — reinstall the CLI and retry unlink to verify).`,
+      );
       return;
     }
     const both = `Codex MCP removal failed: ${message}; verification also failed: ${getMsg}`;
@@ -204,7 +208,9 @@ export async function retireCodexBareEntry(projectDir: string, ourCommand: strin
     );
     return;
   }
-  if (listing.includes(ourCommand) || /(^|[\s"'])serve([\s"']|$)/m.test(listing)) {
+  const hasOurCommand = listing.split(/[\s"']+/).includes(ourCommand);
+  const hasServePin = /(^|[\s"'])serve([\s"']|$)/m.test(listing);
+  if (hasOurCommand && hasServePin) {
     await removeCodexRegistration("obagents", projectDir);
     return;
   }

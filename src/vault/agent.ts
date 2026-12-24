@@ -219,10 +219,15 @@ export function validateAgentName(rawName: string): string {
 }
 
 export function agentExists(name: string): boolean {
-  // Boolean existence checks never throw: an invalid or poisoned name is
-  // simply missing, so listing, sync, and repair skip it instead of aborting.
-  if (!isSafeAgentName(name)) {
+  // Boolean existence checks never throw (read-path split contract): an
+  // invalid or poisoned name is simply missing, so listing, sync, and repair
+  // skip it instead of aborting. Write paths (getAgentDir/getAgentDeletePlan)
+  // throw on invalid names; callers needing validation must call
+  // validateAgentName first. Normalize here so raw input ("ABC", "@abc")
+  // converges on the validated identity.
+  const normalized = normalizeAgentName(name);
+  if (!isSafeAgentName(normalized)) {
     return false;
   }
-  return fs.existsSync(getAgentDir(name));
+  return fs.existsSync(getAgentDir(normalized));
 }

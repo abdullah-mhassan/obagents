@@ -20,6 +20,11 @@ import { basename, dirname, join, resolve } from "node:path";
  * re-appended lexically, so a missing leaf inside a symlinked directory
  * still converges on the same identity as its ancestor root instead of
  * minting a duplicate scope.
+ *
+ * @throws {NodeJS.ErrnoException} ENOTDIR/EACCES/ELOOP/ENAMETOOLONG and
+ * empty/whitespace input errors — fail-closed, never mints a lexical scope
+ * for these states. Callers needing a never-throws isolation check must
+ * catch (see safeRm in scripts/smoke.mjs for the expected pattern).
  */
 export function canonicalizePath(input) {
   if (typeof input !== "string" || input.trim() === "") {
@@ -35,22 +40,30 @@ export function canonicalizePath(input) {
     // paths must throw rather than mint a lexical scope.
     if (err?.code !== "ENOENT") throw err;
   }
-  const segments = [];
-  let parent = resolved;
+  // The direct realpathSync(resolved) above already failed with ENOENT, so
+  // start climbing from its parent. Segments are collected leaf-first and
+  // reversed exactly once after the nearest existing parent is found (O(n),
+  // not O(n^2) per-level copies).
+  // TODO: cap input length up-front (e.g. on `resolved.length`) to bound
+  // sync I/O for attacker-controlled deep missing chains via MCP/CLI.
+  const segments = [basename(resolved)];
+  let parent = dirname(resolved);
   for (;;) {
-    const next = dirname(parent);
-    if (next === parent) {
-      // Nothing resolvable (filesystem root itself is missing/unreadable):
-      // return the lexical resolution rather than throwing.
-      return resolved;
-    }
-    segments.push(basename(parent));
-    parent = next;
     try {
-      return finish(join(realpathSync(parent), ...segments.slice().reverse()));
+      const realParent = realpathSync(parent);
+      segments.reverse();
+      return finish(join(realParent, ...segments));
     } catch (err) {
       // Parent still missing: keep climbing. Anything else fails closed.
       if (err?.code !== "ENOENT") throw err;
     }
+    const next = dirname(parent);
+    if (next === parent) {
+      // Nothing resolvable (filesystem root itself is missing/unreadable):
+      // return the lexical resolution rather than throwing.
+      return finish(resolved);
+    }
+    segments.push(basename(parent));
+    parent = next;
   }
 }

@@ -28,6 +28,6 @@ export function getProjectMcpServerName(projectDir: string): string {
  * exactly like the server-name hash, so one project reached via a symlink
  * alias never yields a matching name with mismatched args.
  */
-export function getProjectMcpServerArgs(projectDir: string): string[] {
-  return ["serve", "--project", projectVault.normalizeProjectPath(projectDir)];
+export function getProjectMcpServerArgs(projectDir: string, normalized?: string): string[] {
+  return ["serve", "--project", normalized ?? projectVault.normalizeProjectPath(projectDir)];
 }

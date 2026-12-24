@@ -145,7 +145,10 @@ function countRemainingUnbackfilled(db: DatabaseType): number {
       .get() as { n: number };
     return row.n;
   } catch {
-    return probeUnbackfilledExists(db) ? -1 : 0;
+    // Count failure stays unknown (-1), never 0: a 0 without a successful
+    // count would let dry-run report complete:true alongside an
+    // unconfirmed probe.
+    return -1;
   }
 }
 
@@ -253,6 +256,11 @@ export function runBackfillBatch(
     return { processed: 0, updated: 0, cursor, complete: false, remaining: -1 };
   }
   if (rows.length === 0) {
+    // Version-before-probe (conservative invalidation, like
+    // isBackfillComplete): capture the version first so a row inserted
+    // between probe and version-read invalidates instead of stranding
+    // behind a stale complete:true.
+    const dvBefore = readDataVersion(db);
     const complete = !probeUnbackfilledExists(db);
     if (complete) {
       try {
@@ -260,7 +268,7 @@ export function runBackfillBatch(
       } catch {
         // Best-effort.
       }
-      completeCache.set(db, { complete: true, dataVersion: readDataVersion(db) });
+      completeCache.set(db, { complete: true, dataVersion: dvBefore });
     } else {
       completeCache.delete(db);
     }
@@ -288,9 +296,12 @@ export function runBackfillBatch(
   });
   tx();
 
+  // Version-before-probe: same conservative invalidation as the
+  // empty-batch branch above (see isBackfillComplete).
+  const dvBefore = readDataVersion(db);
   const complete = !probeUnbackfilledExists(db);
   if (complete) {
-    completeCache.set(db, { complete: true, dataVersion: readDataVersion(db) });
+    completeCache.set(db, { complete: true, dataVersion: dvBefore });
   } else {
     completeCache.delete(db);
   }

@@ -134,6 +134,16 @@ export function rebuildDbFromJsonl(
         }
         live = null;
         renameSync(dbPath, backup);
+        // WAL-mode sidecars belong to the corrupt image: move them alongside
+        // best-effort so no stale -wal/-shm/-journal is left behind at the
+        // original path and the quarantine stays complete for forensics.
+        for (const suffix of ["-wal", "-shm", "-journal"]) {
+          try {
+            renameSync(`${dbPath}${suffix}`, `${backup}${suffix}`);
+          } catch {
+            // Best-effort: sidecar may not exist.
+          }
+        }
         logger.warning(
           `rebuild-db: live store unreadable (${detail}); moved corrupt file aside to ${backup} and restoring the mirror.`,
         );

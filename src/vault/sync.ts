@@ -204,8 +204,12 @@ export class VaultSyncEngine {
     // must fail here — never proceed to write files for a missing agent.
     // The canonical identity is re-resolved too, so a project root created
     // in the gap cannot fork a duplicate scope.
+    // Empty-string projectDir falls back to the pre-resolved projectDir
+    // (consistent with resolveHiveProjectDir trim semantics): canonicalizePath
+    // throws on empty, so never pass a blank string to the resolver.
+    const rawDir = options.projectDir?.trim() ? options.projectDir : projectDir;
     const effectiveDir = !options.dryRun
-      ? projectVault.resolveCanonicalProjectDir(options.projectDir ?? projectDir)
+      ? projectVault.resolveCanonicalProjectDir(rawDir)
       : projectDir;
     if (!options.dryRun && !agentExists(name)) {
       throw new Error(`Agent "${name}" does not exist. Run: obagents create ${name}`);
@@ -276,7 +280,7 @@ export class VaultSyncEngine {
         });
       }
       const nonFileWarning = nonFileEffectWarning(targets);
-      if (nonFileWarning) warnings.push(nonFileWarning);
+      if (nonFileWarning) warnings.push(`Note: ${nonFileWarning}`);
     } catch (err) {
       if (!options.dryRun) {
         // The failure may have hit a target that wrote content and THEN
@@ -392,8 +396,11 @@ export class VaultSyncEngine {
     // links/unlinks. Lock-free commit variant inside (see linkAgent).
     // Dry-run skips the lock (torn-read tradeoff documented on TORN_READ_NOTE).
     const run = async (): Promise<UnlinkOutcome> => {
+    // Same empty-trim fallback as the link path: a blank projectDir never
+    // reaches canonicalizePath (which throws on empty).
+    const rawUnlinkDir = options.projectDir?.trim() ? options.projectDir : projectDir;
     const effectiveDir = !options.dryRun
-      ? projectVault.resolveCanonicalProjectDir(options.projectDir ?? projectDir)
+      ? projectVault.resolveCanonicalProjectDir(rawUnlinkDir)
       : projectDir;
     if (!options.dryRun && !agentExists(name)) {
       throw new Error(`Agent "${name}" does not exist. Run: obagents create ${name}`);
@@ -571,6 +578,9 @@ export class VaultSyncEngine {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         syncErrors.push(`${projectDir}: ${msg}`);
+        // TODO: surface partial failures: include errors in the success report
+        // or return error when syncErrors.length > 0 so callers can
+        // distinguish full vs partial success.
         projectOutcomes.push({
           projectDir,
           results: [],
@@ -719,6 +729,8 @@ export class VaultSyncEngine {
               `run "obagents diff" to verify the current state before retrying.`,
           );
         }
+        const nonFileWarning = nonFileEffectWarning(targets);
+        if (nonFileWarning) logger.warning(`${nonFileWarning} (during recovery of failed activate for "${name}").`);
         throw err;
       }
     });
